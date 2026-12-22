@@ -2,6 +2,7 @@ package com.tomato.live.order.controller;
 
 import com.tomato.live.order.dto.CreateOrderRequest;
 import com.tomato.live.order.dto.OrderResponse;
+import com.tomato.live.order.dto.OrderDetailResponse;
 import com.tomato.live.order.service.OrderService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
@@ -15,6 +16,11 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+
+import java.util.List;
+import java.util.UUID;
 
 @RestController
 @RequestMapping("/api/orders")
@@ -37,5 +43,67 @@ public class OrderController {
         OrderResponse response = orderService.createOrder(
                 request, idempotencyKey, authentication);
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
+
+    @GetMapping
+    @Operation(summary = "Retrieve authenticated customer's orders")
+    public List<OrderDetailResponse> findAll(Authentication authentication) {
+        return orderService.findCustomerOrders(authentication);
+    }
+
+    @GetMapping("/{orderId}")
+    @Operation(summary = "Retrieve an order owned by the authenticated customer")
+    public OrderDetailResponse findById(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderService.findCustomerOrder(orderId, authentication);
+    }
+
+    @PostMapping("/{orderId}/accept")
+    @Operation(summary = "Restaurant accepts an order")
+    public OrderDetailResponse accept(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderService.accept(orderId, authentication);
+    }
+
+    @PostMapping("/{orderId}/ready")
+    @Operation(summary = "Restaurant marks an accepted order ready")
+    public OrderDetailResponse ready(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderService.markReady(orderId, authentication);
+    }
+
+    @PostMapping("/{orderId}/picked-up")
+    @Operation(summary = "Assigned rider marks an order picked up")
+    public OrderDetailResponse pickedUp(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderService.pickedUp(orderId, authentication);
+    }
+
+    @PostMapping("/{orderId}/delivered")
+    @Operation(summary = "Assigned rider marks an order delivered")
+    public OrderDetailResponse delivered(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderService.delivered(orderId, authentication);
+    }
+
+    @PostMapping("/{orderId}/cancel")
+    @Operation(summary = "Customer cancels a placed order")
+    public OrderDetailResponse cancel(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderService.cancel(orderId, authentication);
+    }
+
+    @PostMapping("/{orderId}/restaurant-cancel")
+    @Operation(summary = "Restaurant cancels a placed or accepted order")
+    public OrderDetailResponse cancelByRestaurant(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderService.cancelByRestaurant(orderId, authentication);
     }
 }

@@ -6,6 +6,7 @@ import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpMethod;
 import org.springframework.security.authentication.AuthenticationManager;
 import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
@@ -45,7 +46,12 @@ public class SecurityConfig {
                                 "/actuator/health/**",
                                 "/error"
                         ).permitAll()
-                        .requestMatchers("/api/orders/**").hasRole("CUSTOMER")
+                        .requestMatchers(HttpMethod.GET,
+                                "/api/restaurants",
+                                "/api/restaurants/*",
+                                "/api/restaurants/*/menu").permitAll()
+                        .requestMatchers("/api/orders/**").authenticated()
+                        .requestMatchers("/api/riders/**").authenticated()
                         .anyRequest().authenticated())
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint((request, response, exception) ->

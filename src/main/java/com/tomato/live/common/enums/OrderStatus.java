@@ -1,5 +1,10 @@
 package com.tomato.live.common.enums;
 
 public enum OrderStatus {
-    PLACED
+    PLACED,
+    ACCEPTED,
+    READY,
+    PICKED_UP,
+    DELIVERED,
+    CANCELLED
 }

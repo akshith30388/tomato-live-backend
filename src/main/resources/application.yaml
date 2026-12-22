@@ -1,12 +1,15 @@
+
 spring:
   application:
     name: tomato-live-backend
   profiles:
     default: dev
+
   datasource:
     url: jdbc:postgresql://localhost:5432/tomato_live
     username: tomato
-    password: akshith
+    password: ${DB_PASSWORD}
+
   jpa:
     open-in-view: false
     hibernate:
@@ -15,14 +18,17 @@ spring:
       hibernate:
         jdbc:
           time_zone: UTC
+
   flyway:
     enabled: true
     locations: classpath:db/migration
+
   data:
     redis:
       host: ${REDIS_HOST:localhost}
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD:}
+
   rabbitmq:
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
@@ -30,12 +36,15 @@ spring:
     password: ${RABBITMQ_PASSWORD:tomato}
 
 server:
-  port: ${SERVER_PORT:8080}
+  port: ${SERVER_PORT:8081}
 
 app:
   jwt:
     secret: ${JWT_SECRET:change-me-in-local-development-change-me-now}
     expiration-ms: ${JWT_EXPIRATION_MS:3600000}
+  rabbitmq:
+    dispatch:
+      enabled: ${DISPATCH_ENABLED:false}
 
 springdoc:
   api-docs:
@@ -48,3 +57,7 @@ management:
     web:
       exposure:
         include: health,info
+  endpoint:
+    health:
+      show-details: always
+      show-components: always

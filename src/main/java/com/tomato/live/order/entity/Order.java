@@ -1,6 +1,7 @@
 package com.tomato.live.order.entity;
 
 import com.tomato.live.common.enums.OrderStatus;
+import com.tomato.live.common.enums.PaymentStatus;
 import com.tomato.live.common.util.AuditedEntity;
 import com.tomato.live.restaurant.entity.Restaurant;
 import com.tomato.live.user.entity.User;
@@ -54,6 +55,28 @@ public class Order implements AuditedEntity {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    @Column(name = "accepted_at")
+    private Instant acceptedAt;
+
+    @Column(name = "ready_at")
+    private Instant readyAt;
+
+    @Column(name = "picked_up_at")
+    private Instant pickedUpAt;
+
+    @Column(name = "delivered_at")
+    private Instant deliveredAt;
+
+    @Column(name = "cancelled_at")
+    private Instant cancelledAt;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "payment_status", nullable = false, length = 20)
+    private PaymentStatus paymentStatus;
+
+    @Column(name = "assigned_rider_id")
+    private UUID assignedRiderId;
+
     protected Order() {
     }
 
@@ -67,6 +90,7 @@ public class Order implements AuditedEntity {
         this.requestHash = requestHash;
         this.createdAt = Instant.now();
         this.updatedAt = Instant.now();
+        this.paymentStatus = PaymentStatus.PENDING;
     }
 
     public UUID getId() {
@@ -91,6 +115,53 @@ public class Order implements AuditedEntity {
 
     public String getRequestHash() {
         return requestHash;
+    }
+
+    public Instant getAcceptedAt() {
+        return acceptedAt;
+    }
+
+    public Instant getReadyAt() {
+        return readyAt;
+    }
+
+    public Instant getPickedUpAt() {
+        return pickedUpAt;
+    }
+
+    public Instant getDeliveredAt() {
+        return deliveredAt;
+    }
+
+    public Instant getCancelledAt() {
+        return cancelledAt;
+    }
+
+    public PaymentStatus getPaymentStatus() {
+        return paymentStatus;
+    }
+
+    public UUID getAssignedRiderId() {
+        return assignedRiderId;
+    }
+
+    public void transitionTo(OrderStatus status, Instant timestamp) {
+        this.status = status;
+        this.updatedAt = timestamp;
+        switch (status) {
+            case ACCEPTED -> this.acceptedAt = timestamp;
+            case READY -> this.readyAt = timestamp;
+            case PICKED_UP -> this.pickedUpAt = timestamp;
+            case DELIVERED -> this.deliveredAt = timestamp;
+            case CANCELLED -> this.cancelledAt = timestamp;
+            default -> {
+            }
+        }
+    }
+
+    public void setAssignedRiderId(UUID assignedRiderId) {
+        this.assignedRiderId = assignedRiderId;
+        this.updatedAt = Instant.now();
     }
 
     @Override
