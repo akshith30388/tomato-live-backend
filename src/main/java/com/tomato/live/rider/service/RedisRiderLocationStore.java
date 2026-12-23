@@ -64,13 +64,22 @@ public class RedisRiderLocationStore implements RiderLocationStore {
         if (results == null) {
             return List.of();
         }
+        long freshAfter = Instant.now().minusSeconds(60).toEpochMilli();
         return results.getContent().stream()
                 .map(result -> result.getContent().getName())
-                .filter(name -> "ONLINE".equals(
-                        redisTemplate.opsForHash().get(
-                                AVAILABILITY_KEY, name)))
+                .filter(name -> isOnlineAndFresh(name, freshAfter))
                 .map(UUID::fromString)
                 .toList();
+    }
+
+    private boolean isOnlineAndFresh(String riderId, long freshAfter) {
+        if (!"ONLINE".equals(
+                redisTemplate.opsForHash().get(AVAILABILITY_KEY, riderId))) {
+            return false;
+        }
+        Double lastSeen = redisTemplate.opsForZSet()
+                .score(LAST_SEEN_KEY, riderId);
+        return lastSeen != null && lastSeen >= freshAfter;
     }
 
     @Override

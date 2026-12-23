@@ -14,9 +14,9 @@ Redis GEO location storage and RabbitMQ dispatch infrastructure.
 | Customer order creation and history | Implemented |
 | Order lifecycle and cancellation | Implemented |
 | Rider profile and availability | Implemented |
-| Redis rider location abstraction | Implemented; Redis runtime required for testing |
-| RabbitMQ dispatch outbox | Implemented; RabbitMQ runtime required for testing |
-| Rider offers and assignment | Implemented; concurrency/runtime verification limited |
+| Redis rider location abstraction | GEO discovery, online/freshness filtering; Redis runtime verification required |
+| RabbitMQ dispatch and transactional outbox | Durable JSON messages, confirms/returns, retries and dead-letter queue implemented; broker runtime verification required |
+| Rider offers and assignment | Distance-ranked offers, persisted expiry, single active offer and capacity locking implemented; PostgreSQL concurrency test requires Docker |
 | Payment webhooks | Not implemented |
 | Live tracking | Not implemented |
 | AI support | Not implemented |
@@ -68,6 +68,7 @@ flowchart LR
     Redis["Redis GEO + Availability"]
     Rabbit["RabbitMQ"]
     Queue["tomato.dispatch.ready"]
+    DeadLetter["tomato.dispatch.dead"]
 
     Customer --> Swagger
     Owner --> Swagger
@@ -87,11 +88,12 @@ flowchart LR
     Flyway --> PG
     Outbox --> PG
 
-    Orders -->|Paid READY orders create outbox rows| Outbox
-    Publisher -->|Poll pending/failed rows| Outbox
-    Publisher -->|"Publish order.ready"| Rabbit
+    Orders -->|READY creates outbox row in same transaction| Outbox
+    Publisher -->|Claim due rows with SKIP LOCKED| Outbox
+    Publisher -->|Persistent JSON + correlated confirm| Rabbit
     Rabbit --> Queue
     Queue --> Consumer
+    Consumer -.->|Retry then confirmed republish| DeadLetter
     Consumer --> Offers
     Offers --> PG
     Offers --> Riders
@@ -102,8 +104,8 @@ flowchart LR
 Legend:
 
 - Solid PostgreSQL and application relationships are implemented.
-- Redis and RabbitMQ require a running external service for runtime verification.
-- Flyway migration and PostgreSQL application startup are locally verified.
+- Redis and RabbitMQ require running services for full runtime verification.
+- PostgreSQL is the source of truth; the concurrency test is Docker-gated.
 
 ### Synchronous REST flow
 
@@ -113,11 +115,15 @@ controllers. The caller receives an HTTP response from the application.
 
 ### Asynchronous dispatch flow
 
-The REST order flow does not perform a final rider dispatch synchronously.
-Eligible READY orders create dispatch outbox rows. `DispatchOutboxPublisher`
-periodically publishes them to RabbitMQ. `DispatchConsumer` later runs rider
-selection and offer creation. RabbitMQ availability is not required to start
-the application, but dispatch publishing and consumption require RabbitMQ.
+The REST order flow persists a dispatch outbox row in the same transaction
+that marks an order READY. It does not search for riders or call RabbitMQ in
+the request thread. `DispatchOutboxPublisher` claims due rows with
+`FOR UPDATE SKIP LOCKED`, publishes persistent JSON, and marks a row published
+only after a positive publisher confirm and no mandatory return.
+`DispatchConsumer` performs rider selection asynchronously. No-rider outcomes
+reschedule the persisted outbox row; listener failures retry and the recoverer
+confirms a republish to the dead-letter queue. The pre-existing main queue's
+durable declaration is unchanged.
 
 ## Module responsibilities
 
@@ -140,6 +146,7 @@ Flyway migrations are:
 - V2: convert `request_hash` to `VARCHAR(64)`
 - V3: menus, order items, lifecycle fields, riders, offers and outbox
 - V4: assignment capacity and single accepted offer guards
+- V5: one active offer per order and an index for due outbox work
 
 PostgreSQL is the source of truth for users, ownership, orders, lifecycle,
 menus, riders, offers and dispatch work.
@@ -154,6 +161,7 @@ Important constraints include:
 - Rider capacity check
 - Unique order/rider offer pair
 - Unique accepted offer per order
+- Unique active offer per order
 - Unique outbox row per order
 
 ## Redis design
@@ -173,24 +181,41 @@ Location ping updates:
 4. Update the last-seen sorted set.
 
 Stale riders are marked offline after 60 seconds. Nearby search uses a
-10-kilometer radius in the current implementation.
+10-kilometer radius, Redis ascending-distance order and both Redis and
+PostgreSQL freshness/availability checks.
 
 Redis runtime operations are not claimed verified unless Redis is running.
 
 ## RabbitMQ dispatch design
 
-`DispatchRabbitConfig` defines:
+`DispatchRabbitConfig` defines durable topology:
 
 - Exchange: `tomato.dispatch`
 - Queue: `tomato.dispatch.ready`
 - Routing key: `order.ready`
+- Dead-letter exchange: `tomato.dispatch.dlx`
+- Dead-letter queue: `tomato.dispatch.dead`
 
-`DispatchOutbox` preserves dispatch work in PostgreSQL. The publisher polls
-pending or retryable rows and marks successfully published entries.
-`DispatchConsumer` is optional and enabled with `DISPATCH_ENABLED=true`.
+The publisher uses correlated confirms and mandatory returns. The outbox is
+claimed in bounded batches using PostgreSQL `SKIP LOCKED`; failed publication
+uses persistent exponential backoff, and pending/failed rows survive restarts.
+Messages carry JSON `DispatchMessage` records and persistent delivery mode.
+The listener makes three total attempts before a confirmed republish to the
+durable dead-letter queue. The main queue's existing durable declaration is
+unchanged to avoid argument conflicts on brokers that already have it.
 
-This is the transactional-outbox pattern: REST transaction and broker
-publication are kept consistent through a database work queue.
+This is at-least-once delivery: a crash after broker confirmation but before
+the PostgreSQL commit can redeliver. The consumer locks the order and exits
+without creating another offer when it is already assigned or has an active
+offer. PostgreSQL constraints provide a second guard.
+
+Rider assignment uses Redis GEO's ascending distance results, excludes riders
+whose location is older than 60 seconds or who are offline, then locks and
+checks each PostgreSQL rider row for current availability and capacity. Only
+one 30-second offer is active per order. Acceptance, rejection and expiry
+serialize on the order row; expired offers are polled from PostgreSQL every
+second and continue to the next eligible rider after restarts. A no-rider
+result moves the outbox row back to a retryable state with capped backoff.
 
 ## Authentication and authorization
 
@@ -238,15 +263,20 @@ sequenceDiagram
 
     Restaurant->>Order: Mark READY
     Order->>DB: Persist READY transition
-    Order->>Outbox: Create dispatch row if paid
-    Pub->>Outbox: Poll pending rows
-    Pub->>MQ: Publish order.ready
-    MQ->>Consumer: Deliver dispatch message
-    Consumer->>Redis: Search nearby riders
-    Redis-->>Consumer: Eligible rider IDs
-    Consumer->>DB: Lock order/rider/offer
-    Consumer->>DB: Create 30-second offer
-    Rider->>Order: Accept or reject offer
+    Order->>Outbox: Insert in same transaction
+    Pub->>Outbox: Claim due rows with SKIP LOCKED
+    Pub->>MQ: Persistent JSON + correlation ID
+    MQ-->>Pub: Confirm (or return/failure)
+    Pub->>Outbox: Mark published only after confirm
+    MQ->>Consumer: Deliver message asynchronously
+    Consumer->>DB: Lock order; check active offer/assignment
+    Consumer->>Redis: Search nearby riders by distance
+    Redis-->>Consumer: Online and fresh rider IDs
+    Consumer->>DB: Lock rider; check availability/capacity
+    Consumer->>DB: Persist 30-second offer
+    Rider->>DB: Accept or reject
+    DB->>DB: Expiry poll persists EXPIRED and continues
+    Consumer-->>MQ: Retry failures; dead-letter after limit
 ```
 
 ## Project structure
@@ -271,7 +301,9 @@ src/main/resources/
 
 docs/
 ├── DAY2_SWAGGER_TESTING_GUIDE.md
-└── DAY2_ARCHITECTURE_EXPLANATION.md
+├── DAY2_ARCHITECTURE_EXPLANATION.md
+├── DAY3_SWAGGER_TESTING_GUIDE.md
+└── DAY3_ARCHITECTURE_EXPLANATION.md
 ```
 
 ## API documentation
@@ -282,19 +314,19 @@ Local Swagger URLs:
 - `http://localhost:18082/docs`
 - `http://localhost:18082/v3/api-docs`
 
-The complete manual testing workflow is in
-[docs/DAY2_SWAGGER_TESTING_GUIDE.md](docs/DAY2_SWAGGER_TESTING_GUIDE.md).
+Manual workflows:
+[Day 2](docs/DAY2_SWAGGER_TESTING_GUIDE.md) and
+[Day 3](docs/DAY3_SWAGGER_TESTING_GUIDE.md).
 
 ## Local setup
 
 ### PostgreSQL 18.4
 
 Create or use the local `tomato_live` database and a `tomato` application user.
-The existing `application.yaml` uses local defaults.
+The defaults are `localhost:5432/tomato_live` and user `tomato`; provide the
+password through `DB_PASSWORD`. `DB_URL` and `DB_USERNAME` can override them.
 
 ```powershell
-$env:DB_URL="jdbc:postgresql://localhost:5432/tomato_live"
-$env:DB_USERNAME="tomato"
 $env:DB_PASSWORD="<local-password>"
 $env:JWT_SECRET="<at-least-32-random-characters>"
 $env:SERVER_PORT="18082"
@@ -319,21 +351,23 @@ RabbitMQ configuration:
 ```powershell
 $env:RABBITMQ_HOST="localhost"
 $env:RABBITMQ_PORT="5672"
-$env:RABBITMQ_USERNAME="tomato"
+$env:RABBITMQ_USERNAME="tomato_app"
 $env:RABBITMQ_PASSWORD="<password>"
 $env:DISPATCH_ENABLED="true"
 ```
 
-Set `DISPATCH_ENABLED=false` or leave it unset to start without the consumer.
-The outbox publisher may still attempt RabbitMQ publishing and record failures.
+The broker must allow durable exchange/queue declaration. Enable
+`DISPATCH_ENABLED=true` to start the listener; keep it false when testing only
+the REST APIs. The outbox publisher continues to publish independently of the
+listener flag.
 
 ## Environment variables
 
 | Variable | Purpose |
 |---|---|
 | `SERVER_PORT` | Application port |
-| `DB_URL` | PostgreSQL JDBC URL |
-| `DB_USERNAME` | PostgreSQL user |
+| `DB_URL` | PostgreSQL JDBC URL (default: local `tomato_live`) |
+| `DB_USERNAME` | PostgreSQL user (default: `tomato`) |
 | `DB_PASSWORD` | PostgreSQL password |
 | `REDIS_HOST` | Redis host |
 | `REDIS_PORT` | Redis port |
@@ -352,7 +386,7 @@ The outbox publisher may still attempt RabbitMQ publishing and record failures.
 .\mvnw.cmd "-Dflyway.url=jdbc:postgresql://localhost:5432/tomato_live" "-Dflyway.user=tomato" "-Dflyway.password=<password>" flyway:validate
 ```
 
-Never edit V1, V2 or V3 after they are applied. Add new versioned migrations.
+Never edit an applied migration. Add new versioned migrations.
 
 ## Testing
 
@@ -362,7 +396,14 @@ Run non-Docker tests:
 .\mvnw.cmd "-Dtest=AuthServiceTest,JwtServiceTest,TomatoLiveBackendApplicationTests,RiderDomainTest,OrderStateTest" test
 ```
 
-Testcontainers requires Docker:
+Run the focused Day 3 dispatch tests (the PostgreSQL concurrency class is
+skipped automatically when Docker is unavailable):
+
+```powershell
+.\mvnw.cmd "-Dtest=DispatchOutboxPublisherTest,DispatchConsumerTest,RiderOfferDispatchTest,RiderDispatchConcurrencyPostgresTest" test
+```
+
+With Docker available, run the full Testcontainers suite:
 
 ```powershell
 .\mvnw.cmd test
@@ -370,20 +411,19 @@ Testcontainers requires Docker:
 
 ## Known limitations
 
-- Redis runtime was not verified without a running Redis instance.
-- RabbitMQ runtime publishing and consumption were not verified without RabbitMQ.
-- Testcontainers concurrency tests require Docker.
+- Redis runtime assignment requires Redis; an unavailable Redis service prevents rider location discovery.
+- RabbitMQ confirm, consumer and dead-letter behavior require a reachable broker and valid credentials.
+- PostgreSQL row-lock concurrency tests require Docker/Testcontainers.
 - Payment status has no payment-webhook implementation.
 - Live tracking and AI support are not implemented.
 - Rider capacity updates have no dedicated management API yet.
-- Dispatch assignment is initialized only for READY and PAID order flows.
+- Dispatch is triggered by READY orders; payment processing is not implemented and does not gate this Day 3 flow.
 
 ## Future roadmap
 
 - Payment webhook verification
 - Live delivery tracking
 - Production Redis health and monitoring
-- RabbitMQ dead-letter exchanges and full retry policies
 - Rider acceptance API testing at scale
 - SSE or WebSocket tracking
 - AI customer support using order data

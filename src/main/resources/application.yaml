@@ -6,8 +6,8 @@ spring:
     default: dev
 
   datasource:
-    url: jdbc:postgresql://localhost:5432/tomato_live
-    username: tomato
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/tomato_live}
+    username: ${DB_USERNAME:tomato}
     password: ${DB_PASSWORD}
 
   jpa:
@@ -32,11 +32,16 @@ spring:
   rabbitmq:
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
-    username: ${RABBITMQ_USERNAME:tomato}
-    password: ${RABBITMQ_PASSWORD:tomato}
+    username: ${RABBITMQ_USERNAME:tomato_app}
+    password: ${RABBITMQ_PASSWORD}
+    connection-timeout: 5s
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    template:
+      mandatory: true
 
 server:
-  port: ${SERVER_PORT:8081}
+  port: ${SERVER_PORT:8080}
 
 app:
   jwt:

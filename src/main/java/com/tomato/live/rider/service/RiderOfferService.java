@@ -4,6 +4,8 @@ import com.tomato.live.auth.security.AuthenticatedUser;
 import com.tomato.live.common.enums.Role;
 import com.tomato.live.common.enums.RiderAvailability;
 import com.tomato.live.common.exception.BusinessException;
+import com.tomato.live.common.enums.OrderStatus;
+import com.tomato.live.dispatch.service.DispatchOutboxRetryService;
 import com.tomato.live.order.entity.Order;
 import com.tomato.live.order.repository.OrderRepository;
 import com.tomato.live.rider.dto.RiderOfferResponse;
@@ -27,40 +29,57 @@ public class RiderOfferService {
     private final RiderRepository riderRepository;
     private final OrderRepository orderRepository;
     private final RiderLocationStore locationStore;
+    private final DispatchOutboxRetryService dispatchOutboxRetryService;
 
     public RiderOfferService(RiderOfferRepository offerRepository,
                              RiderRepository riderRepository,
                              OrderRepository orderRepository,
-                             RiderLocationStore locationStore) {
+                             RiderLocationStore locationStore,
+                             DispatchOutboxRetryService dispatchOutboxRetryService) {
         this.offerRepository = offerRepository;
         this.riderRepository = riderRepository;
         this.orderRepository = orderRepository;
         this.locationStore = locationStore;
+        this.dispatchOutboxRetryService = dispatchOutboxRetryService;
     }
 
     @Transactional
-    public void assignNext(UUID orderId) {
+    public DispatchAssignmentResult assignNext(UUID orderId) {
         Order order = orderRepository.findWithLockById(orderId)
                 .orElseThrow();
         if (order.getAssignedRiderId() != null) {
-            return;
+            return DispatchAssignmentResult.ALREADY_ASSIGNED;
+        }
+        if (order.getStatus() != OrderStatus.READY) {
+            return DispatchAssignmentResult.NOT_DISPATCHABLE;
+        }
+        Instant now = Instant.now();
+        offerRepository.expireExpiredByOrder(orderId, now);
+        if (offerRepository.existsByOrder_IdAndStatusAndExpiresAtAfter(
+                orderId, "OFFERED", now)) {
+            return DispatchAssignmentResult.ACTIVE_OFFER_EXISTS;
         }
         var riderIds = locationStore.findNearby(
                 order.getRestaurant().getLatitude(),
                 order.getRestaurant().getLongitude(),
                 10);
+        Instant staleCutoff = now.minusSeconds(60);
         for (UUID riderId : riderIds) {
             Rider rider = riderRepository.findWithLockById(riderId).orElse(null);
             if (rider == null
                     || rider.getAvailability() != RiderAvailability.ONLINE
+                    || rider.getLastSeenAt() == null
+                    || !rider.getLastSeenAt().isAfter(staleCutoff)
                     || !rider.hasCapacity()
                     || offerRepository.existsByOrder_IdAndRider_Id(
                             orderId, riderId)) {
                 continue;
             }
             offerRepository.save(new RiderOffer(order, rider));
-            return;
+            return DispatchAssignmentResult.ASSIGNED;
         }
+        dispatchOutboxRetryService.retryWhenNoRiderIsAvailable(orderId);
+        return DispatchAssignmentResult.NO_ELIGIBLE_RIDERS;
     }
 
     @Transactional(readOnly = true)
@@ -75,21 +94,31 @@ public class RiderOfferService {
                     HttpStatus.FORBIDDEN, "FORBIDDEN",
                     "You cannot view another rider's offers");
         }
-        var offers = offerRepository.findByRider_IdAndStatus(riderId, "OFFERED")
+        var offers = offerRepository.findByRider_IdAndStatusAndExpiresAtAfter(
+                        riderId, "OFFERED", Instant.now())
                 .stream()
-                .filter(offer -> offer.getExpiresAt().isAfter(Instant.now()))
                 .map(offer -> new RiderOfferResponse(
                         offer.getId(), offer.getOrder().getId()))
                 .toList();
         return new RiderOffersResponse(offers);
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = OfferExpiredException.class)
     public void accept(UUID offerId, Authentication authentication) {
         AuthenticatedUser principal = requireRider(authentication);
-        RiderOffer offer = offerRepository.findWithLockById(offerId)
+        RiderOffer offerReference = offerRepository.findById(offerId)
                 .orElseThrow(() -> new BusinessException(
                         HttpStatus.NOT_FOUND, "NOT_FOUND", "Offer not found"));
+        if (!offerReference.getRider().getUser().getId().equals(principal.getId())) {
+            throw new BusinessException(
+                    HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "You cannot accept another rider's offer");
+        }
+        UUID orderId = offerReference.getOrder().getId();
+        Order lockedOrder = orderRepository.findWithLockById(orderId)
+                .orElseThrow();
+        RiderOffer offer = offerRepository.findWithLockById(offerId)
+                .orElseThrow();
         if (!offer.getRider().getUser().getId().equals(principal.getId())) {
             throw new BusinessException(
                     HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -99,23 +128,11 @@ public class RiderOfferService {
             throw new BusinessException(
                     HttpStatus.CONFLICT, "CONFLICT", "Offer is not active");
         }
-        if (offer.getExpiresAt().isBefore(Instant.now())) {
+        if (!offer.getExpiresAt().isAfter(Instant.now())) {
             offer.expire();
-            throw new BusinessException(
-                    HttpStatus.CONFLICT, "CONFLICT", "Offer has expired");
+            assignNext(orderId);
+            throw new OfferExpiredException();
         }
-        if (!offer.getRider().hasCapacity()) {
-            throw new BusinessException(
-                    HttpStatus.CONFLICT, "CONFLICT", "Rider capacity reached");
-        }
-        if (offer.getOrder().getAssignedRiderId() != null) {
-            throw new BusinessException(
-                    HttpStatus.CONFLICT, "CONFLICT",
-                    "Order already has an assigned rider");
-        }
-        Order lockedOrder = orderRepository.findWithLockById(
-                offer.getOrder().getId())
-                .orElseThrow();
         Rider lockedRider = riderRepository.findWithLockById(
                 offer.getRider().getId())
                 .orElseThrow();
@@ -132,12 +149,21 @@ public class RiderOfferService {
         orderRepository.save(lockedOrder);
     }
 
-    @Transactional
+    @Transactional(noRollbackFor = OfferExpiredException.class)
     public void reject(UUID offerId, Authentication authentication) {
         AuthenticatedUser principal = requireRider(authentication);
-        RiderOffer offer = offerRepository.findWithLockById(offerId)
+        RiderOffer offerReference = offerRepository.findById(offerId)
                 .orElseThrow(() -> new BusinessException(
                         HttpStatus.NOT_FOUND, "NOT_FOUND", "Offer not found"));
+        if (!offerReference.getRider().getUser().getId().equals(principal.getId())) {
+            throw new BusinessException(
+                    HttpStatus.FORBIDDEN, "FORBIDDEN",
+                    "You cannot reject another rider's offer");
+        }
+        UUID orderId = offerReference.getOrder().getId();
+        orderRepository.findWithLockById(orderId).orElseThrow();
+        RiderOffer offer = offerRepository.findWithLockById(offerId)
+                .orElseThrow();
         if (!offer.getRider().getUser().getId().equals(principal.getId())) {
             throw new BusinessException(
                     HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -147,22 +173,37 @@ public class RiderOfferService {
             throw new BusinessException(
                     HttpStatus.CONFLICT, "CONFLICT", "Offer is not active");
         }
+        if (!offer.getExpiresAt().isAfter(Instant.now())) {
+            offer.expire();
+            assignNext(orderId);
+            throw new OfferExpiredException();
+        }
         offer.reject();
         offerRepository.save(offer);
-        assignNext(offer.getOrder().getId());
+        assignNext(orderId);
     }
 
-    @Scheduled(fixedDelay = 10000)
+    @Scheduled(fixedDelay = 1000)
     @Transactional
     public void expireOffers() {
-        riderRepository.findAll();
-        offerRepository.findAll().stream()
-                .filter(offer -> "OFFERED".equals(offer.getStatus()))
-                .filter(offer -> offer.getExpiresAt().isBefore(Instant.now()))
-                .forEach(offer -> {
-                    offer.expire();
-                    assignNext(offer.getOrder().getId());
-                });
+        Instant now = Instant.now();
+        for (UUID offerId : offerRepository.findExpiredOfferIds(now)) {
+            RiderOffer offerReference = offerRepository.findById(offerId)
+                    .orElse(null);
+            if (offerReference == null) {
+                continue;
+            }
+            UUID orderId = offerReference.getOrder().getId();
+            orderRepository.findWithLockById(orderId).orElseThrow();
+            RiderOffer offer = offerRepository.findWithLockById(offerId)
+                    .orElse(null);
+            if (offer != null
+                    && "OFFERED".equals(offer.getStatus())
+                    && !offer.getExpiresAt().isAfter(now)) {
+                offer.expire();
+                assignNext(orderId);
+            }
+        }
     }
 
     private AuthenticatedUser requireRider(Authentication authentication) {

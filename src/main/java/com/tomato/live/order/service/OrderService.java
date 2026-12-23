@@ -35,10 +35,8 @@ import java.util.UUID;
 import java.util.List;
 import com.tomato.live.dispatch.entity.DispatchOutbox;
 import com.tomato.live.dispatch.repository.DispatchOutboxRepository;
-import com.tomato.live.common.enums.PaymentStatus;
 import com.tomato.live.rider.repository.RiderRepository;
 import com.tomato.live.common.enums.OrderStatus;
-import java.time.Instant;
 
 @Service
 public class OrderService {
@@ -240,8 +238,7 @@ public class OrderService {
         requireTransition(order, OrderStatus.ACCEPTED, OrderStatus.READY);
         order.transitionTo(OrderStatus.READY, Instant.now());
         Order saved = orderRepository.save(order);
-        if (saved.getPaymentStatus() == PaymentStatus.PAID
-                && dispatchOutboxRepository.findByOrder_Id(saved.getId()).isEmpty()) {
+        if (dispatchOutboxRepository.findByOrder_Id(saved.getId()).isEmpty()) {
             dispatchOutboxRepository.save(new DispatchOutbox(
                     saved,
                     saved.getId().toString()
@@ -271,7 +268,9 @@ public class OrderService {
     public OrderDetailResponse delivered(UUID orderId,
                                          Authentication authentication) {
         AuthenticatedUser principal = requireRole(authentication, Role.RIDER);
-        Order order = findOrder(orderId);
+        Order order = orderRepository.findWithLockById(orderId)
+                .orElseThrow(() -> new BusinessException(
+                        HttpStatus.NOT_FOUND, "NOT_FOUND", "Order not found"));
         if (!isAssignedRider(order, principal)) {
             throw new BusinessException(
                     HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -279,7 +278,7 @@ public class OrderService {
         }
         requireTransition(order, OrderStatus.PICKED_UP, OrderStatus.DELIVERED);
         order.transitionTo(OrderStatus.DELIVERED, Instant.now());
-        riderRepository.findById(order.getAssignedRiderId())
+        riderRepository.findWithLockById(order.getAssignedRiderId())
                 .ifPresent(rider -> {
                     rider.decrementActiveDeliveries();
                     riderRepository.save(rider);

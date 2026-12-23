@@ -18,9 +18,13 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @Service
 public class RiderService {
+    private static final Logger logger = LoggerFactory.getLogger(RiderService.class);
+
     private final RiderRepository riderRepository;
     private final UserRepository userRepository;
     private final RiderLocationStore locationStore;
@@ -95,15 +99,15 @@ public class RiderService {
     public void offlineStaleRiders() {
         try {
             locationStore.markOfflineIfStale();
-        } catch (RuntimeException ignored) {
-            return;
+        } catch (RuntimeException exception) {
+            logger.warn("Could not mark stale riders offline in Redis", exception);
         }
-        Instant cutoff = Instant.now().minusSeconds(60);
-        riderRepository.findAll().stream()
-                .filter(rider -> rider.getAvailability() == RiderAvailability.ONLINE)
-                .filter(rider -> rider.getLastSeenAt() == null
-                        || rider.getLastSeenAt().isBefore(cutoff))
-                .forEach(rider -> rider.setAvailability(RiderAvailability.OFFLINE));
+        Instant now = Instant.now();
+        riderRepository.markStaleOffline(
+                RiderAvailability.ONLINE,
+                RiderAvailability.OFFLINE,
+                now.minusSeconds(60),
+                now);
     }
 
     private Rider getOrCreateRider(Authentication authentication) {
