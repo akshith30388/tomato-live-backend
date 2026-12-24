@@ -23,6 +23,13 @@ delivery mode. Correlated publisher confirms are enabled, mandatory publishing
 is used, and returned messages are treated as failed publishes. An outbox row
 is marked `PUBLISHED` only after a positive confirm and no return.
 
+The listener uses Spring AMQP automatic acknowledgement: successful listener
+completion acknowledges the delivery. A Redis connection failure is recorded
+as a retryable outbox state before the delivery is acknowledged, so rider
+discovery resumes after Redis recovers. Other listener failures enter the
+retry interceptor; recovery acknowledges only after its confirmed dead-letter
+republish succeeds.
+
 The listener is enabled with `DISPATCH_ENABLED=true`. Listener exceptions are
 attempted up to three times total (the initial attempt and two retries) with
 exponential intervals. After the configured attempts,
@@ -59,6 +66,16 @@ backoff so a later retry can discover riders who have come online. The delay
 grows exponentially and is capped at five minutes. The publisher's retry
 state is PostgreSQL-backed and survives restarts.
 
+A Redis connection failure during rider lookup also moves the order's outbox
+row to `FAILED` before the Rabbit delivery is acknowledged. If the retry
+cannot be persisted, the exception is allowed to reach the listener retry and
+dead-letter recovery path.
+
+Rider rejection and acceptance of an expired offer do not perform a new
+Redis search in the HTTP request. They make the existing outbox row immediately
+due in the same transaction as the offer state change; the publisher and
+consumer perform the next rider selection asynchronously.
+
 ## Asynchronous execution
 
 `OrderService.markReady` only commits the order and outbox row; it does not
@@ -72,8 +89,8 @@ does not perform dispatch.
 1. Lock the order row and verify it is READY and not already assigned.
 2. Expire any overdue offers for the order and stop if a non-expired offer is
    already active.
-3. Query Redis GEO within 10 km. Redis returns candidates in ascending
-   distance order.
+3. Query Redis GEO within the configured `DISPATCH_RADIUS_KM` (default 10 km).
+   Redis returns candidates in ascending distance order.
 4. Exclude candidates whose Redis availability is not ONLINE or whose Redis
    last-seen timestamp is older than 60 seconds.
 5. Lock each candidate's PostgreSQL rider row and re-check online status,
@@ -129,6 +146,9 @@ state; no V1–V4 migration is changed.
 Mockito tests cover message conversion/delegation, publisher confirm handling,
 redelivery guards and no-rider retry scheduling. A PostgreSQL Testcontainers
 test exercises rider capacity row locking and the active-offer unique index.
-That database test is skipped when Docker is unavailable. RabbitMQ confirm,
-retry and DLQ behavior and Redis GEO ranking require running local services;
-unit tests do not claim to prove those broker/database runtime behaviors.
+The Docker-gated PostgreSQL concurrency and RabbitMQ failure-path tests were
+skipped because Docker was unavailable. The latest local audit did verify
+RabbitMQ 4.4.2 connectivity, durable dispatch topology, a confirmed
+publish/consume cycle, and durable outbox retry after Redis connection failure.
+Redis GEO ranking and rider assignment remain unverified because Redis was
+unavailable; unit tests do not claim to prove those behaviors.

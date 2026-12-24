@@ -14,8 +14,8 @@ Redis GEO location storage and RabbitMQ dispatch infrastructure.
 | Customer order creation and history | Implemented |
 | Order lifecycle and cancellation | Implemented |
 | Rider profile and availability | Implemented |
-| Redis rider location abstraction | GEO discovery, online/freshness filtering; Redis runtime verification required |
-| RabbitMQ dispatch and transactional outbox | Durable JSON messages, confirms/returns, retries and dead-letter queue implemented; broker runtime verification required |
+| Redis rider location abstraction | GEO discovery and online/freshness filtering implemented; Redis was unavailable during the latest runtime audit |
+| RabbitMQ dispatch and transactional outbox | Durable topology and asynchronous publish/consume verified against local RabbitMQ 4.4.2; nack/return and broker DLQ integration tests remain Docker-gated |
 | Rider offers and assignment | Distance-ranked offers, persisted expiry, single active offer and capacity locking implemented; PostgreSQL concurrency test requires Docker |
 | Payment webhooks | Not implemented |
 | Live tracking | Not implemented |
@@ -93,7 +93,8 @@ flowchart LR
     Publisher -->|Persistent JSON + correlated confirm| Rabbit
     Rabbit --> Queue
     Queue --> Consumer
-    Consumer -.->|Retry then confirmed republish| DeadLetter
+    Consumer -.->|Redis outage: schedule durable outbox retry| Outbox
+    Consumer -.->|Other failures: retry then confirmed republish| DeadLetter
     Consumer --> Offers
     Offers --> PG
     Offers --> Riders
@@ -121,9 +122,10 @@ the request thread. `DispatchOutboxPublisher` claims due rows with
 `FOR UPDATE SKIP LOCKED`, publishes persistent JSON, and marks a row published
 only after a positive publisher confirm and no mandatory return.
 `DispatchConsumer` performs rider selection asynchronously. No-rider outcomes
-reschedule the persisted outbox row; listener failures retry and the recoverer
-confirms a republish to the dead-letter queue. The pre-existing main queue's
-durable declaration is unchanged.
+reschedule the persisted outbox row. A Redis connection failure also returns
+the event to the durable outbox retry schedule; other listener failures retry
+and the recoverer confirms a republish to the dead-letter queue. The
+pre-existing main queue's durable declaration is unchanged.
 
 ## Module responsibilities
 
@@ -181,8 +183,9 @@ Location ping updates:
 4. Update the last-seen sorted set.
 
 Stale riders are marked offline after 60 seconds. Nearby search uses a
-10-kilometer radius, Redis ascending-distance order and both Redis and
-PostgreSQL freshness/availability checks.
+configurable radius (`DISPATCH_RADIUS_KM`, default 10 km), Redis
+ascending-distance order and both Redis and PostgreSQL freshness/availability
+checks.
 
 Redis runtime operations are not claimed verified unless Redis is running.
 
@@ -200,9 +203,11 @@ The publisher uses correlated confirms and mandatory returns. The outbox is
 claimed in bounded batches using PostgreSQL `SKIP LOCKED`; failed publication
 uses persistent exponential backoff, and pending/failed rows survive restarts.
 Messages carry JSON `DispatchMessage` records and persistent delivery mode.
-The listener makes three total attempts before a confirmed republish to the
-durable dead-letter queue. The main queue's existing durable declaration is
-unchanged to avoid argument conflicts on brokers that already have it.
+Redis connection failures during assignment are returned to the durable outbox
+retry schedule before the Rabbit delivery is acknowledged. Other listener
+failures make three total attempts before a confirmed republish to the durable
+dead-letter queue. The main queue's existing durable declaration is unchanged
+to avoid argument conflicts on brokers that already have it.
 
 This is at-least-once delivery: a crash after broker confirmation but before
 the PostgreSQL commit can redeliver. The consumer locks the order and exits
@@ -216,6 +221,9 @@ one 30-second offer is active per order. Acceptance, rejection and expiry
 serialize on the order row; expired offers are polled from PostgreSQL every
 second and continue to the next eligible rider after restarts. A no-rider
 result moves the outbox row back to a retryable state with capped backoff.
+Rejection or an expired-offer response marks the same outbox row immediately
+due; the next selection runs through the asynchronous publisher and consumer,
+not in the HTTP request.
 
 ## Authentication and authorization
 
@@ -275,8 +283,10 @@ sequenceDiagram
     Consumer->>DB: Lock rider; check availability/capacity
     Consumer->>DB: Persist 30-second offer
     Rider->>DB: Accept or reject
-    DB->>DB: Expiry poll persists EXPIRED and continues
-    Consumer-->>MQ: Retry failures; dead-letter after limit
+    DB->>Outbox: Rejection/expired acceptance makes retry immediately due
+    DB->>DB: Background expiry poll persists EXPIRED and continues
+    Consumer->>Outbox: Schedule durable retry on Redis connection failure
+    Consumer-->>MQ: Other failures retry; confirmed dead-letter after limit
 ```
 
 ## Project structure
@@ -351,7 +361,7 @@ RabbitMQ configuration:
 ```powershell
 $env:RABBITMQ_HOST="localhost"
 $env:RABBITMQ_PORT="5672"
-$env:RABBITMQ_USERNAME="tomato_app"
+$env:RABBITMQ_USERNAME="<configured-user>"
 $env:RABBITMQ_PASSWORD="<password>"
 $env:DISPATCH_ENABLED="true"
 ```
@@ -376,6 +386,7 @@ listener flag.
 | `RABBITMQ_USERNAME` | RabbitMQ user |
 | `RABBITMQ_PASSWORD` | RabbitMQ password |
 | `DISPATCH_ENABLED` | Enable dispatch consumer |
+| `DISPATCH_RADIUS_KM` | Rider search radius in kilometers (default: `10`) |
 | `JWT_SECRET` | JWT signing secret |
 | `JWT_EXPIRATION_MS` | JWT lifetime in milliseconds |
 
@@ -412,7 +423,7 @@ With Docker available, run the full Testcontainers suite:
 ## Known limitations
 
 - Redis runtime assignment requires Redis; an unavailable Redis service prevents rider location discovery.
-- RabbitMQ confirm, consumer and dead-letter behavior require a reachable broker and valid credentials.
+- The local RabbitMQ connection, durable topology, and dispatch delivery were verified; NACK/return and DLQ failure-path tests require Docker/Testcontainers.
 - PostgreSQL row-lock concurrency tests require Docker/Testcontainers.
 - Payment status has no payment-webhook implementation.
 - Live tracking and AI support are not implemented.

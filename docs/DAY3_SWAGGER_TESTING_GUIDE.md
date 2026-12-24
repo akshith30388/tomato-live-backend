@@ -21,6 +21,7 @@ $env:RABBITMQ_PORT="5672"
 $env:RABBITMQ_USERNAME="<configured-user>"
 $env:RABBITMQ_PASSWORD="<configured-password>"
 $env:DISPATCH_ENABLED="true"
+$env:DISPATCH_RADIUS_KM="10"
 $env:JWT_SECRET="<at-least-32-random-characters>"
 $env:SERVER_PORT="18082"
 .\mvnw.cmd spring-boot:run
@@ -32,70 +33,121 @@ Open `http://localhost:18082/docs` or
 
 ## Prepare a dispatch
 
-Use the existing Swagger auth endpoints to register/log in a customer,
-restaurant owner and rider, then click **Authorize** and enter each JWT as a
-Bearer token for the applicable requests.
+Use `POST /api/auth/register` three times to create accounts. Example request
+bodies (use unique email addresses and passwords of 8–72 characters):
 
-1. As the rider, send a recent location:
+```json
+{
+  "name": "Dispatch Customer",
+  "email": "dispatch-customer@example.com",
+  "password": "customer-pass-123",
+  "role": "CUSTOMER"
+}
+```
 
-   `POST /api/riders/location`
+Repeat with `"role": "RESTAURANT"` and `"role": "RIDER"` and unique names and
+emails. For each account, call `POST /api/auth/login`:
 
-   ```json
-   {
-     "latitude": 17.385,
-     "longitude": 78.4867
-   }
-   ```
+```json
+{
+  "email": "dispatch-customer@example.com",
+  "password": "customer-pass-123"
+}
+```
 
-2. As the same rider, set availability:
+Copy the returned JWT. In Swagger, click **Authorize** and enter `Bearer
+<token>` for the applicable account before protected requests.
 
-   `PUT /api/riders/availability`
+As the restaurant owner, call `POST /api/restaurants`:
 
-   ```json
-   {
-     "availability": "ONLINE"
-   }
-   ```
+```json
+{
+  "name": "Dispatch Test Restaurant",
+  "email": "dispatch-restaurant@example.com",
+  "address": "1 Test Street",
+  "latitude": 17.385,
+  "longitude": 78.4867,
+  "active": true
+}
+```
 
-   The rider must have a location ping within the prior 60 seconds when
-   assignment runs. Redis is required for GEO discovery.
+Then call `POST /api/restaurants/{restaurantId}/menu` with the returned
+restaurant ID:
 
-3. As the customer, create an order using the exact `CreateOrderRequest`
-   schema shown by Swagger. Use a unique `Idempotency-Key`.
-4. As the owning restaurant user, call:
+```json
+{
+  "name": "Dispatch Test Meal",
+  "description": "Test item",
+  "price": 12.50,
+  "available": true
+}
+```
 
-   - `POST /api/orders/{orderId}/accept`
-   - `POST /api/orders/{orderId}/ready`
+As the rider, send a recent location:
 
-   The second request inserts the dispatch outbox row in the same database
-   transaction as the READY state. Payment status does not gate Day 3 dispatch;
-   payment processing is not implemented.
+`POST /api/riders/location`
 
-5. Allow the scheduled publisher and Rabbit listener to process the event.
-   Poll:
+```json
+{
+  "latitude": 17.385,
+  "longitude": 78.4867
+}
+```
 
-   `GET /api/riders/{riderId}/offers`
+Then call `PUT /api/riders/availability`:
 
-   The response shape remains:
+```json
+{
+  "availability": "ONLINE"
+}
+```
 
-   ```json
-   {
-     "offers": [
-       {
-         "offer_id": "<offer UUID>",
-         "order_id": "<order UUID>"
-       }
-     ]
-   }
-   ```
+As the customer, call `POST /api/orders`, provide a new
+`Idempotency-Key` header, and use the restaurant/menu IDs from the earlier
+responses:
 
-6. As the offered rider, call either:
+```json
+{
+  "restaurantId": "<restaurant UUID>",
+  "total": 12.50,
+  "items": [
+    {
+      "menuItemId": "<menu item UUID>",
+      "quantity": 1
+    }
+  ]
+}
+```
 
-   - `POST /api/riders/offers/{offerId}/accept`
-   - `POST /api/riders/offers/{offerId}/reject`
+As the owning restaurant user, call in order:
 
-   Acceptance assigns the rider and consumes one capacity slot. Rejection
-   causes the next eligible rider, ranked by Redis GEO distance, to be offered.
+- `POST /api/orders/{orderId}/accept`
+- `POST /api/orders/{orderId}/ready`
+
+The READY call inserts the dispatch outbox row in the same transaction. The
+rider must have a location update within the last 60 seconds when assignment
+runs. Redis is required for GEO discovery.
+
+Wait for the scheduled publisher and asynchronous RabbitMQ listener, then call
+`GET /api/riders/{riderId}/offers` as the rider. The response remains:
+
+```json
+{
+  "offers": [
+    {
+      "offer_id": "<offer UUID>",
+      "order_id": "<order UUID>"
+    }
+  ]
+}
+```
+
+As the offered rider, call either `POST /api/riders/offers/{offerId}/accept`
+or `POST /api/riders/offers/{offerId}/reject`. Acceptance assigns the rider and
+consumes one capacity slot. Rejection offers the order to the next eligible
+rider, ranked by Redis GEO distance. Rejection only schedules the existing
+outbox event immediately; the next selection runs asynchronously outside the
+HTTP request.
 
 ## Expiry, retry and recovery checks
 
@@ -140,7 +192,7 @@ Bearer token for the applicable requests.
 | Symptom | Check |
 |---|---|
 | No outbox row | Confirm the order transition succeeded to READY |
-| Outbox is `FAILED` | Check RabbitMQ reachability/credentials or that the order has eligible fresh riders |
+| Outbox is `FAILED` | Check RabbitMQ reachability/credentials, Redis availability, or that the order has eligible fresh riders; failed rows retry with backoff |
 | Outbox is `PUBLISHED`, no offer | Confirm `DISPATCH_ENABLED=true`, listener health, Redis availability and rider freshness |
 | Message appears in the dead-letter queue | Inspect listener errors and payload, correct the cause, then manually redrive |
 | Offer is not visible | Confirm rider ownership/JWT and that the offer has not expired |
