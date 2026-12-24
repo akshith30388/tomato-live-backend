@@ -95,4 +95,11 @@ public class DispatchOutbox {
                 Math.min(300, 10L * (1L << Math.min(attempts, 5))));
         this.updatedAt = Instant.now();
     }
+
+    public void retryImmediately() {
+        this.attempts++;
+        this.status = "FAILED";
+        this.nextAttemptAt = Instant.now();
+        this.updatedAt = Instant.now();
+    }
 }

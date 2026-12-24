@@ -5,6 +5,8 @@ import com.tomato.live.order.dto.OrderResponse;
 import com.tomato.live.order.dto.OrderDetailResponse;
 import com.tomato.live.order.service.OrderService;
 import io.swagger.v3.oas.annotations.Operation;
+import io.swagger.v3.oas.annotations.responses.ApiResponse;
+import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
@@ -35,8 +37,15 @@ public class OrderController {
 
     @PostMapping
     @Operation(summary = "Create an order with client-side idempotency")
+    @ApiResponses({
+            @ApiResponse(responseCode = "201", description = "Order created"),
+            @ApiResponse(responseCode = "400", description = "Invalid request or idempotency key"),
+            @ApiResponse(responseCode = "401", description = "Authentication required"),
+            @ApiResponse(responseCode = "404", description = "Restaurant or menu item not found"),
+            @ApiResponse(responseCode = "409", description = "Idempotency key conflicts with another payload")
+    })
     public ResponseEntity<OrderResponse> create(
-            @RequestHeader(value = "Idempotency-Key", required = false)
+            @RequestHeader(value = "Idempotency-Key")
             String idempotencyKey,
             @Valid @RequestBody CreateOrderRequest request,
             Authentication authentication) {

@@ -2,6 +2,7 @@ package com.tomato.live.rider;
 
 import com.tomato.live.common.enums.OrderStatus;
 import com.tomato.live.common.enums.Role;
+import com.tomato.live.common.enums.RiderAvailability;
 import com.tomato.live.dispatch.service.DispatchOutboxRetryService;
 import com.tomato.live.auth.security.AuthenticatedUser;
 import com.tomato.live.order.entity.Order;
@@ -32,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyDouble;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -58,7 +60,7 @@ class RiderOfferDispatchTest {
         retryService = mock(DispatchOutboxRetryService.class);
         offerService = new RiderOfferService(
                 offerRepository, riderRepository, orderRepository,
-                locationStore, retryService);
+                locationStore, retryService, 10);
         order = mock(Order.class);
         Restaurant restaurant = mock(Restaurant.class);
         when(orderRepository.findWithLockById(orderId))
@@ -93,6 +95,39 @@ class RiderOfferDispatchTest {
     }
 
     @Test
+    void selectsNearestEligibleRiderAfterSkippingStaleAndFullRiders() {
+        UUID staleId = UUID.randomUUID();
+        UUID fullId = UUID.randomUUID();
+        UUID nearestEligibleId = UUID.randomUUID();
+        UUID fartherEligibleId = UUID.randomUUID();
+        Rider stale = eligibleRider(staleId, Instant.now().minusSeconds(61), true);
+        Rider full = eligibleRider(fullId, Instant.now(), false);
+        Rider nearestEligible = eligibleRider(
+                nearestEligibleId, Instant.now(), true);
+        Rider fartherEligible = eligibleRider(
+                fartherEligibleId, Instant.now(), true);
+        when(locationStore.findNearby(any(), any(), eq(10.0)))
+                .thenReturn(List.of(staleId, fullId,
+                        nearestEligibleId, fartherEligibleId));
+        when(riderRepository.findWithLockById(staleId))
+                .thenReturn(Optional.of(stale));
+        when(riderRepository.findWithLockById(fullId))
+                .thenReturn(Optional.of(full));
+        when(riderRepository.findWithLockById(nearestEligibleId))
+                .thenReturn(Optional.of(nearestEligible));
+        when(riderRepository.findWithLockById(fartherEligibleId))
+                .thenReturn(Optional.of(fartherEligible));
+
+        assertEquals(DispatchAssignmentResult.ASSIGNED,
+                offerService.assignNext(orderId));
+
+        verify(offerRepository).save(argThat(offer ->
+                offer.getRider().getId().equals(nearestEligibleId)));
+        verify(riderRepository, never()).findWithLockById(fartherEligibleId);
+        verify(retryService, never()).retryWhenNoRiderIsAvailable(orderId);
+    }
+
+    @Test
     void acceptingOfferAssignsRiderAndConsumesCapacity() {
         UUID offerId = UUID.randomUUID();
         Rider rider = rider(riderUserId);
@@ -110,28 +145,28 @@ class RiderOfferDispatchTest {
     }
 
     @Test
-    void rejectionExpiresOfferAndOffersNextEligibleRider() {
+    void rejectionSchedulesNextOfferOutsideTheHttpRequest() {
         UUID offerId = UUID.randomUUID();
         RiderOffer offer = new RiderOffer(order, rider(riderUserId));
         when(offerRepository.findById(offerId)).thenReturn(Optional.of(offer));
         when(offerRepository.findWithLockById(offerId)).thenReturn(Optional.of(offer));
-        when(locationStore.findNearby(any(), any(), eq(10.0))).thenReturn(List.of());
 
         offerService.reject(offerId, authentication(riderUserId));
 
         assertEquals("REJECTED", offer.getStatus());
-        verify(retryService).retryWhenNoRiderIsAvailable(orderId);
+        verify(locationStore, never()).findNearby(any(), any(), anyDouble());
+        verify(retryService).retryAfterOfferEnded(orderId);
+        verify(retryService, never()).retryWhenNoRiderIsAvailable(orderId);
     }
 
     @Test
-    void expiredAcceptancePersistsExpiryAndAttemptsNextRider() {
+    void expiredAcceptancePersistsExpiryAndSchedulesNextOffer() {
         UUID offerId = UUID.randomUUID();
         RiderOffer offer = new RiderOffer(order, rider(riderUserId));
         ReflectionTestUtils.setField(
                 offer, "expiresAt", Instant.now().minusSeconds(1));
         when(offerRepository.findById(offerId)).thenReturn(Optional.of(offer));
         when(offerRepository.findWithLockById(offerId)).thenReturn(Optional.of(offer));
-        when(locationStore.findNearby(any(), any(), eq(10.0))).thenReturn(List.of());
 
         OfferExpiredException exception = assertThrows(
                 OfferExpiredException.class,
@@ -139,33 +174,55 @@ class RiderOfferDispatchTest {
 
         assertEquals("OFFER_EXPIRED", exception.getErrorCode());
         assertEquals("EXPIRED", offer.getStatus());
-        verify(retryService).retryWhenNoRiderIsAvailable(orderId);
+        verify(locationStore, never()).findNearby(any(), any(), anyDouble());
+        verify(retryService).retryAfterOfferEnded(orderId);
     }
 
     @Test
     void expiryPollFindsPersistedOfferAndContinuesDispatch() {
         UUID offerId = UUID.randomUUID();
+        UUID nextRiderId = UUID.randomUUID();
         RiderOffer offer = new RiderOffer(order, rider(riderUserId));
+        Rider nextRider = eligibleRider(nextRiderId, Instant.now(), true);
         ReflectionTestUtils.setField(
                 offer, "expiresAt", Instant.now().minusSeconds(1));
         when(offerRepository.findExpiredOfferIds(any()))
                 .thenReturn(List.of(offerId));
         when(offerRepository.findById(offerId)).thenReturn(Optional.of(offer));
         when(offerRepository.findWithLockById(offerId)).thenReturn(Optional.of(offer));
-        when(locationStore.findNearby(any(), any(), eq(10.0))).thenReturn(List.of());
+        when(locationStore.findNearby(any(), any(), eq(10.0)))
+                .thenReturn(List.of(nextRiderId));
+        when(riderRepository.findWithLockById(nextRiderId))
+                .thenReturn(Optional.of(nextRider));
 
         offerService.expireOffers();
 
         assertEquals("EXPIRED", offer.getStatus());
-        verify(retryService).retryWhenNoRiderIsAvailable(orderId);
+        verify(offerRepository).save(argThat(nextOffer ->
+                nextOffer.getRider().getId().equals(nextRiderId)));
+        verify(retryService, never()).retryWhenNoRiderIsAvailable(orderId);
     }
 
     private Rider rider(UUID userId) {
+        return eligibleRider(riderId, Instant.now(), true, userId);
+    }
+
+    private Rider eligibleRider(UUID id, Instant lastSeen, boolean capacity) {
+        return eligibleRider(id, lastSeen, capacity, UUID.randomUUID());
+    }
+
+    private Rider eligibleRider(UUID id,
+                                Instant lastSeen,
+                                boolean capacity,
+                                UUID userId) {
         User user = mock(User.class);
         when(user.getId()).thenReturn(userId);
         Rider rider = mock(Rider.class);
-        when(rider.getId()).thenReturn(riderId);
+        when(rider.getId()).thenReturn(id);
         when(rider.getUser()).thenReturn(user);
+        when(rider.getAvailability()).thenReturn(RiderAvailability.ONLINE);
+        when(rider.getLastSeenAt()).thenReturn(lastSeen);
+        when(rider.hasCapacity()).thenReturn(capacity);
         return rider;
     }
 

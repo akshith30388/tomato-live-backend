@@ -2,6 +2,7 @@ package com.tomato.live.dispatch.config;
 
 import org.springframework.amqp.core.Binding;
 import org.springframework.amqp.core.BindingBuilder;
+import org.springframework.amqp.core.AcknowledgeMode;
 import org.springframework.amqp.core.DirectExchange;
 import org.springframework.amqp.core.Queue;
 import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
@@ -12,6 +13,7 @@ import org.springframework.amqp.rabbit.connection.CachingConnectionFactory;
 import org.springframework.amqp.rabbit.connection.ConnectionFactory;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.rabbit.retry.RepublishMessageRecovererWithConfirms;
+import org.aopalliance.aop.Advice;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.beans.factory.annotation.Qualifier;
@@ -70,10 +72,7 @@ public class DispatchRabbitConfig {
     }
 
     @Bean
-    public SimpleRabbitListenerContainerFactory dispatchListenerContainerFactory(
-            ConnectionFactory connectionFactory,
-            MessageConverter dispatchMessageConverter,
-            RabbitTemplate rabbitTemplate) {
+    public Advice dispatchRetryAdvice(RabbitTemplate rabbitTemplate) {
         RepublishMessageRecovererWithConfirms recoverer =
                 new RepublishMessageRecovererWithConfirms(
                         rabbitTemplate,
@@ -81,17 +80,25 @@ public class DispatchRabbitConfig {
                         DEAD_LETTER_ROUTING_KEY,
                         CachingConnectionFactory.ConfirmType.CORRELATED);
         recoverer.setConfirmTimeout(5000);
+        return RetryInterceptorBuilder.stateless()
+                .maxRetries(2)
+                .backOffOptions(1000, 2.0, 5000)
+                .recoverer(recoverer)
+                .build();
+    }
 
+    @Bean
+    public SimpleRabbitListenerContainerFactory dispatchListenerContainerFactory(
+            ConnectionFactory connectionFactory,
+            MessageConverter dispatchMessageConverter,
+            Advice dispatchRetryAdvice) {
         SimpleRabbitListenerContainerFactory factory =
                 new SimpleRabbitListenerContainerFactory();
         factory.setConnectionFactory(connectionFactory);
         factory.setMessageConverter(dispatchMessageConverter);
+        factory.setAcknowledgeMode(AcknowledgeMode.AUTO);
         factory.setDefaultRequeueRejected(true);
-        factory.setAdviceChain(RetryInterceptorBuilder.stateless()
-                .maxRetries(2)
-                .backOffOptions(1000, 2.0, 5000)
-                .recoverer(recoverer)
-                .build());
+        factory.setAdviceChain(dispatchRetryAdvice);
         return factory;
     }
 

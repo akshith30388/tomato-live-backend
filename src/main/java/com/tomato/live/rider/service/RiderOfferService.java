@@ -14,6 +14,7 @@ import com.tomato.live.rider.entity.Rider;
 import com.tomato.live.rider.entity.RiderOffer;
 import com.tomato.live.rider.repository.RiderOfferRepository;
 import com.tomato.live.rider.repository.RiderRepository;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.security.core.Authentication;
@@ -30,17 +31,25 @@ public class RiderOfferService {
     private final OrderRepository orderRepository;
     private final RiderLocationStore locationStore;
     private final DispatchOutboxRetryService dispatchOutboxRetryService;
+    private final double dispatchRadiusKm;
 
     public RiderOfferService(RiderOfferRepository offerRepository,
                              RiderRepository riderRepository,
                              OrderRepository orderRepository,
                              RiderLocationStore locationStore,
-                             DispatchOutboxRetryService dispatchOutboxRetryService) {
+                             DispatchOutboxRetryService dispatchOutboxRetryService,
+                             @Value("${app.dispatch.radius-km:10}")
+                             double dispatchRadiusKm) {
         this.offerRepository = offerRepository;
         this.riderRepository = riderRepository;
         this.orderRepository = orderRepository;
         this.locationStore = locationStore;
         this.dispatchOutboxRetryService = dispatchOutboxRetryService;
+        if (dispatchRadiusKm <= 0) {
+            throw new IllegalArgumentException(
+                    "Dispatch radius must be greater than zero");
+        }
+        this.dispatchRadiusKm = dispatchRadiusKm;
     }
 
     @Transactional
@@ -62,7 +71,7 @@ public class RiderOfferService {
         var riderIds = locationStore.findNearby(
                 order.getRestaurant().getLatitude(),
                 order.getRestaurant().getLongitude(),
-                10);
+                dispatchRadiusKm);
         Instant staleCutoff = now.minusSeconds(60);
         for (UUID riderId : riderIds) {
             Rider rider = riderRepository.findWithLockById(riderId).orElse(null);
@@ -130,7 +139,7 @@ public class RiderOfferService {
         }
         if (!offer.getExpiresAt().isAfter(Instant.now())) {
             offer.expire();
-            assignNext(orderId);
+            dispatchOutboxRetryService.retryAfterOfferEnded(orderId);
             throw new OfferExpiredException();
         }
         Rider lockedRider = riderRepository.findWithLockById(
@@ -175,12 +184,12 @@ public class RiderOfferService {
         }
         if (!offer.getExpiresAt().isAfter(Instant.now())) {
             offer.expire();
-            assignNext(orderId);
+            dispatchOutboxRetryService.retryAfterOfferEnded(orderId);
             throw new OfferExpiredException();
         }
         offer.reject();
         offerRepository.save(offer);
-        assignNext(orderId);
+        dispatchOutboxRetryService.retryAfterOfferEnded(orderId);
     }
 
     @Scheduled(fixedDelay = 1000)

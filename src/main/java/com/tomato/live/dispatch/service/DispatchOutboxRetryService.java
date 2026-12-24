@@ -33,4 +33,38 @@ public class DispatchOutboxRetryService {
                     orderId);
         }
     }
+
+    @Transactional
+    public void retryAfterTransientFailure(UUID orderId, RuntimeException failure) {
+        var outbox = outboxRepository.findWithLockByOrder_Id(orderId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Cannot schedule dispatch retry because order "
+                                + orderId + " has no outbox row",
+                        failure));
+        if ("FAILED".equals(outbox.getStatus())) {
+            logger.debug("Dispatch retry is already scheduled for order {}", orderId);
+            return;
+        }
+        if (!"PENDING".equals(outbox.getStatus())
+                && !"PUBLISHED".equals(outbox.getStatus())) {
+            throw new IllegalStateException(
+                    "Cannot retry dispatch for order " + orderId
+                            + " from outbox status " + outbox.getStatus(),
+                    failure);
+        }
+        outbox.failed();
+        logger.info("Scheduled dispatch retry for order {} after transient processing failure",
+                orderId);
+    }
+
+    @Transactional
+    public void retryAfterOfferEnded(UUID orderId) {
+        var outbox = outboxRepository.findWithLockByOrder_Id(orderId)
+                .orElseThrow(() -> new IllegalStateException(
+                        "Cannot schedule dispatch retry because order "
+                                + orderId + " has no outbox row"));
+        outbox.retryImmediately();
+        logger.info("Scheduled immediate dispatch retry for order {} after offer ended",
+                orderId);
+    }
 }
