@@ -1,6 +1,7 @@
 package com.tomato.live.rider;
 
 import com.tomato.live.common.enums.OrderStatus;
+import com.tomato.live.common.enums.PaymentStatus;
 import com.tomato.live.common.enums.Role;
 import com.tomato.live.common.enums.RiderAvailability;
 import com.tomato.live.dispatch.service.DispatchOutboxRetryService;
@@ -67,6 +68,7 @@ class RiderOfferDispatchTest {
                 .thenReturn(Optional.of(order));
         when(order.getId()).thenReturn(orderId);
         when(order.getStatus()).thenReturn(OrderStatus.READY);
+        when(order.getPaymentStatus()).thenReturn(PaymentStatus.PAID);
         when(order.getRestaurant()).thenReturn(restaurant);
         when(restaurant.getLatitude()).thenReturn(new BigDecimal("17.38"));
         when(restaurant.getLongitude()).thenReturn(new BigDecimal("78.48"));
@@ -92,6 +94,17 @@ class RiderOfferDispatchTest {
                 offerService.assignNext(orderId));
 
         verify(retryService).retryWhenNoRiderIsAvailable(orderId);
+    }
+
+    @Test
+    void unpaidReadyOrderDoesNotSearchForRiders() {
+        when(order.getPaymentStatus()).thenReturn(PaymentStatus.PENDING);
+
+        assertEquals(DispatchAssignmentResult.PAYMENT_NOT_CONFIRMED,
+                offerService.assignNext(orderId));
+
+        verify(locationStore, never()).findNearby(any(), any(), anyDouble());
+        verify(retryService, never()).retryWhenNoRiderIsAvailable(orderId);
     }
 
     @Test

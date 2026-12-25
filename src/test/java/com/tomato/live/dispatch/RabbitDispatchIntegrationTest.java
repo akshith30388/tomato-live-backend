@@ -18,6 +18,7 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate;
 import org.springframework.amqp.support.converter.JacksonJsonMessageConverter;
 import org.springframework.aop.framework.ProxyFactory;
 import org.testcontainers.containers.GenericContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.utility.DockerImageName;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -44,10 +45,13 @@ class RabbitDispatchIntegrationTest {
                     .withExposedPorts(5672)
                     .withEnv("RABBITMQ_DEFAULT_USER", TEST_USERNAME)
                     .withEnv("RABBITMQ_DEFAULT_PASS", TEST_PASSWORD)
-                    .withStartupTimeout(java.time.Duration.ofMinutes(2));
+                    .withStartupTimeout(java.time.Duration.ofMinutes(2))
+                    .waitingFor(Wait.forLogMessage(
+                            ".*Server startup complete.*\\n", 1));
 
     private static CachingConnectionFactory connectionFactory;
     private static RabbitTemplate rabbitTemplate;
+    private static JacksonJsonMessageConverter messageConverter;
 
     @BeforeAll
     static void configureBroker() {
@@ -60,7 +64,9 @@ class RabbitDispatchIntegrationTest {
 
         rabbitTemplate = new RabbitTemplate(connectionFactory);
         rabbitTemplate.setMandatory(true);
-        rabbitTemplate.setMessageConverter(new JacksonJsonMessageConverter());
+        messageConverter = new JacksonJsonMessageConverter(
+                DispatchMessage.class.getPackageName());
+        rabbitTemplate.setMessageConverter(messageConverter);
 
         DispatchRabbitConfig config = new DispatchRabbitConfig();
         RabbitAdmin admin = new RabbitAdmin(connectionFactory);
@@ -109,9 +115,9 @@ class RabbitDispatchIntegrationTest {
         Message received = rabbitTemplate.receive(DispatchRabbitConfig.QUEUE, 5000);
         assertNotNull(received);
         assertEquals(MessageDeliveryMode.PERSISTENT,
-                received.getMessageProperties().getDeliveryMode());
-        DispatchMessage decoded = (DispatchMessage) rabbitTemplate
-                .getMessageConverter().fromMessage(received);
+                received.getMessageProperties().getReceivedDeliveryMode());
+        DispatchMessage decoded =
+                (DispatchMessage) messageConverter.fromMessage(received);
         assertEquals(orderId, decoded.orderId());
     }
 

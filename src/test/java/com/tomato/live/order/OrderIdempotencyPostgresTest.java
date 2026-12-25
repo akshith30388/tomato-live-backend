@@ -1,3 +1,4 @@
+
 package com.tomato.live.order;
 
 import org.junit.jupiter.api.Test;
@@ -10,6 +11,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 
+import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -49,23 +51,35 @@ class OrderIdempotencyPostgresTest {
         String key = "concurrent-" + UUID.randomUUID();
         Instant now = Instant.now();
 
+        Timestamp timestamp = Timestamp.from(now);
+
         jdbcTemplate.update("""
                 INSERT INTO users (
                     id, name, email, password_hash, role, created_at, updated_at
                 ) VALUES (?, ?, ?, ?, 'CUSTOMER', ?, ?)
                 """,
-                customerId, "Test", "test-" + customerId + "@example.com",
-                "hash", now, now);
+                customerId,
+                "Test",
+                "test-" + customerId + "@example.com",
+                "hash",
+                timestamp,
+                timestamp
+        );
+
         jdbcTemplate.update("""
                 INSERT INTO restaurants (
                     id, name, email, address, latitude, longitude,
                     active, created_at, updated_at
                 ) VALUES (?, 'Test', ?, 'Test', 17.38, 78.48, true, ?, ?)
                 """,
-                restaurantId, "restaurant-" + restaurantId + "@example.com",
-                now, now);
+                restaurantId,
+                "restaurant-" + restaurantId + "@example.com",
+                timestamp,
+                timestamp
+        );
 
         ExecutorService executor = Executors.newFixedThreadPool(12);
+
         try {
             var tasks = IntStream.range(0, 20)
                     .mapToObj(index -> executor.submit(() -> jdbcTemplate.update("""
@@ -75,22 +89,36 @@ class OrderIdempotencyPostgresTest {
                             ) VALUES (?, ?, ?, 'PLACED', 450.00, ?, ?, ?, ?)
                             ON CONFLICT (customer_id, idempotency_key) DO NOTHING
                             """,
-                            UUID.randomUUID(), customerId, restaurantId,
-                            key, "hash-" + index, now, now)))
+                            UUID.randomUUID(),
+                            customerId,
+                            restaurantId,
+                            key,
+                            "hash-" + index,
+                            timestamp,
+                            timestamp
+                    )))
                     .toList();
+
             for (var task : tasks) {
                 task.get();
             }
         } finally {
             executor.shutdown();
-            executor.awaitTermination(10, TimeUnit.SECONDS);
+
+            if (!executor.awaitTermination(10, TimeUnit.SECONDS)) {
+                executor.shutdownNow();
+            }
         }
 
         Integer count = jdbcTemplate.queryForObject("""
                 SELECT COUNT(*) FROM orders
                 WHERE customer_id = ? AND idempotency_key = ?
                 """,
-                Integer.class, customerId, key);
+                Integer.class,
+                customerId,
+                key
+        );
+
         assertEquals(1, count);
     }
 }
