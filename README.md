@@ -3,7 +3,8 @@
 Tomato Live is a modular-monolith Spring Boot backend for food ordering and
 initial delivery dispatch. It supports JWT authentication, restaurant and menu
 management, customer orders, order lifecycle transitions, rider availability,
-Redis GEO location storage and RabbitMQ dispatch infrastructure.
+Redis GEO location storage, signed payment webhooks and RabbitMQ dispatch
+infrastructure.
 
 ## Current implementation status
 
@@ -17,7 +18,7 @@ Redis GEO location storage and RabbitMQ dispatch infrastructure.
 | Redis rider location abstraction | GEO discovery and online/freshness filtering implemented; Redis was unavailable during the latest runtime audit |
 | RabbitMQ dispatch and transactional outbox | Durable topology and asynchronous publish/consume verified against local RabbitMQ 4.4.2; nack/return and broker DLQ integration tests remain Docker-gated |
 | Rider offers and assignment | Distance-ranked offers, persisted expiry, single active offer and capacity locking implemented; PostgreSQL concurrency test requires Docker |
-| Payment webhooks | Not implemented |
+| Payment webhooks | HMAC-SHA256 verification, replay-window validation, event idempotency, exact order-amount validation and transactional payment/outbox updates implemented |
 | Live tracking | Not implemented |
 | AI support | Not implemented |
 | Deployment | Not implemented |
@@ -254,12 +255,46 @@ stateDiagram-v2
 ```
 
 Invalid transitions return `409 INVALID_STATE_TRANSITION`.
+An order can become READY before payment is confirmed, but it is not eligible
+for dispatch until its payment status is `PAID`. A successful payment webhook
+and the READY transition serialize on the order row; the outbox row is created
+in the transaction that first observes both conditions.
+
+## Payment webhook
+
+`POST /api/payments/webhook` is public at the HTTP authentication layer and
+authenticates providers with `X-Signature`. The header format is
+`t={unix_timestamp},v1={hex_digest}`. The HMAC-SHA256 digest covers the exact
+request bytes prefixed with `{timestamp}.`; the default accepted timestamp
+window is five minutes. Configure `PAYMENT_WEBHOOK_SECRET` before using the
+endpoint.
+
+Supported success payload:
+
+```json
+{
+  "eventId": "provider-event-id",
+  "type": "payment.succeeded",
+  "orderId": "order-uuid",
+  "amount": 24.50
+}
+```
+
+Only `payment.succeeded` changes order payment state. The service verifies the
+order and exact amount, stores the provider event ID idempotently, marks the
+order PAID, and creates or re-queues the existing dispatch outbox row when the
+order is READY—all in one PostgreSQL transaction. Repeated matching event IDs
+are acknowledged as duplicates; reuse with different order or amount data
+returns a conflict. Other valid event types are acknowledged with status
+`ignored`.
 
 ## Rider dispatch sequence
 
 ```mermaid
 sequenceDiagram
     participant Restaurant as Restaurant Owner
+    participant Provider as Payment Provider
+    participant Webhook as Payment Webhook
     participant Order as Order Service
     participant DB as PostgreSQL
     participant Outbox as Dispatch Outbox
@@ -270,9 +305,17 @@ sequenceDiagram
     participant Rider as Rider
 
     Restaurant->>Order: Mark READY
-    Order->>DB: Persist READY transition
-    Order->>Outbox: Insert in same transaction
+    Order->>DB: Lock order and persist READY
+    Provider->>Webhook: Signed payment.succeeded event
+    Webhook->>Webhook: Verify exact raw-body HMAC and timestamp
+    Webhook->>DB: Lock order; validate amount and persist event + PAID
+    alt Order already READY
+        Webhook->>Outbox: Insert or re-queue in same transaction
+    else Payment confirmed before READY
+        Order->>Outbox: Insert when READY transition commits
+    end
     Pub->>Outbox: Claim due rows with SKIP LOCKED
+    Pub->>DB: Publish only PAID, READY orders
     Pub->>MQ: Persistent JSON + correlation ID
     MQ-->>Pub: Confirm (or return/failure)
     Pub->>Outbox: Mark published only after confirm
@@ -297,6 +340,7 @@ src/main/java/com/tomato/live/
 ├── user/
 ├── restaurant/
 ├── order/
+├── payment/
 ├── rider/
 ├── dispatch/
 ├── common/
@@ -328,6 +372,9 @@ Manual workflows:
 [Day 2](docs/DAY2_SWAGGER_TESTING_GUIDE.md) and
 [Day 3](docs/DAY3_SWAGGER_TESTING_GUIDE.md).
 
+The payment webhook is documented under the **Payments** tag; it does not use
+JWT Bearer authentication, but every request must have a valid `X-Signature`.
+
 ## Local setup
 
 ### PostgreSQL 18.4
@@ -339,6 +386,7 @@ password through `DB_PASSWORD`. `DB_URL` and `DB_USERNAME` can override them.
 ```powershell
 $env:DB_PASSWORD="<local-password>"
 $env:JWT_SECRET="<at-least-32-random-characters>"
+$env:PAYMENT_WEBHOOK_SECRET="<provider-webhook-secret>"
 $env:SERVER_PORT="18082"
 .\mvnw.cmd spring-boot:run
 ```
@@ -389,6 +437,8 @@ listener flag.
 | `DISPATCH_RADIUS_KM` | Rider search radius in kilometers (default: `10`) |
 | `JWT_SECRET` | JWT signing secret |
 | `JWT_EXPIRATION_MS` | JWT lifetime in milliseconds |
+| `PAYMENT_WEBHOOK_SECRET` | HMAC secret used to verify payment provider webhooks |
+| `PAYMENT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` | Allowed webhook timestamp age/future skew (default: `300`) |
 
 ## Database migrations
 
@@ -398,6 +448,8 @@ listener flag.
 ```
 
 Never edit an applied migration. Add new versioned migrations.
+Migration V6 adds the `payment_webhook_events` idempotency table; migrations
+V1–V5 remain unchanged.
 
 ## Testing
 
@@ -407,11 +459,11 @@ Run non-Docker tests:
 .\mvnw.cmd "-Dtest=AuthServiceTest,JwtServiceTest,TomatoLiveBackendApplicationTests,RiderDomainTest,OrderStateTest" test
 ```
 
-Run the focused Day 3 dispatch tests (the PostgreSQL concurrency class is
+Run the focused payment and Day 3 dispatch tests (PostgreSQL-backed tests are
 skipped automatically when Docker is unavailable):
 
 ```powershell
-.\mvnw.cmd "-Dtest=DispatchOutboxPublisherTest,DispatchConsumerTest,RiderOfferDispatchTest,RiderDispatchConcurrencyPostgresTest" test
+.\mvnw.cmd "-Dtest=PaymentWebhookSignatureVerifierTest,PaymentWebhookServiceTest,PaymentWebhookPostgresTest,OrderPaymentDispatchGateTest,DispatchOutboxPublisherTest,DispatchConsumerTest,RiderOfferDispatchTest,RiderDispatchConcurrencyPostgresTest" test
 ```
 
 With Docker available, run the full Testcontainers suite:
@@ -425,7 +477,7 @@ With Docker available, run the full Testcontainers suite:
 - Redis runtime assignment requires Redis; an unavailable Redis service prevents rider location discovery.
 - The local RabbitMQ connection, durable topology, and dispatch delivery were verified; NACK/return and DLQ failure-path tests require Docker/Testcontainers.
 - PostgreSQL row-lock concurrency tests require Docker/Testcontainers.
-- Payment status has no payment-webhook implementation.
+- Payment collection, provider-specific payment initiation, refunds and reconciliation are not implemented.
 - Live tracking and AI support are not implemented.
 - Rider capacity updates have no dedicated management API yet.
 - Dispatch is triggered by READY orders; payment processing is not implemented and does not gate this Day 3 flow.
