@@ -23,6 +23,13 @@ public interface DispatchOutboxRepository extends JpaRepository<DispatchOutbox, 
             FROM dispatch_outbox
             WHERE status IN ('PENDING', 'FAILED')
               AND next_attempt_at <= :cutoff
+              AND EXISTS (
+                  SELECT 1
+                  FROM orders
+                  WHERE orders.id = dispatch_outbox.order_id
+                    AND orders.payment_status = 'PAID'
+                    AND orders.status = 'READY'
+              )
             ORDER BY created_at
             LIMIT :batchSize
             FOR UPDATE SKIP LOCKED

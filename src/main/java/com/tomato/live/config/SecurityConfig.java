@@ -39,6 +39,7 @@ public class SecurityConfig {
                 .authorizeHttpRequests(authorize -> authorize
                         .requestMatchers(
                                 "/api/auth/**",
+                                "/api/payments/webhook",
                                 "/docs",
                                 "/swagger-ui/**",
                                 "/v3/api-docs/**",

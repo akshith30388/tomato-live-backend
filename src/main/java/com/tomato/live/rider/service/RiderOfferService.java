@@ -5,6 +5,7 @@ import com.tomato.live.common.enums.Role;
 import com.tomato.live.common.enums.RiderAvailability;
 import com.tomato.live.common.exception.BusinessException;
 import com.tomato.live.common.enums.OrderStatus;
+import com.tomato.live.common.enums.PaymentStatus;
 import com.tomato.live.dispatch.service.DispatchOutboxRetryService;
 import com.tomato.live.order.entity.Order;
 import com.tomato.live.order.repository.OrderRepository;
@@ -61,6 +62,9 @@ public class RiderOfferService {
         }
         if (order.getStatus() != OrderStatus.READY) {
             return DispatchAssignmentResult.NOT_DISPATCHABLE;
+        }
+        if (order.getPaymentStatus() != PaymentStatus.PAID) {
+            return DispatchAssignmentResult.PAYMENT_NOT_CONFIRMED;
         }
         Instant now = Instant.now();
         offerRepository.expireExpiredByOrder(orderId, now);

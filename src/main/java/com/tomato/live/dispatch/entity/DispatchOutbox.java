@@ -102,4 +102,10 @@ public class DispatchOutbox {
         this.nextAttemptAt = Instant.now();
         this.updatedAt = Instant.now();
     }
+
+    public void makeDueNow() {
+        this.status = "FAILED";
+        this.nextAttemptAt = Instant.now();
+        this.updatedAt = Instant.now();
+    }
 }

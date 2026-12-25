@@ -141,6 +141,11 @@ public class Order implements AuditedEntity {
         return paymentStatus;
     }
 
+    public void markPaid(Instant timestamp) {
+        this.paymentStatus = PaymentStatus.PAID;
+        this.updatedAt = timestamp;
+    }
+
     public UUID getAssignedRiderId() {
         return assignedRiderId;
     }

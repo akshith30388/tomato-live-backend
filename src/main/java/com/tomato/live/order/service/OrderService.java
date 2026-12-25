@@ -37,6 +37,7 @@ import com.tomato.live.dispatch.entity.DispatchOutbox;
 import com.tomato.live.dispatch.repository.DispatchOutboxRepository;
 import com.tomato.live.rider.repository.RiderRepository;
 import com.tomato.live.common.enums.OrderStatus;
+import com.tomato.live.common.enums.PaymentStatus;
 
 @Service
 public class OrderService {
@@ -222,7 +223,7 @@ public class OrderService {
     public OrderDetailResponse accept(UUID orderId,
                                       Authentication authentication) {
         AuthenticatedUser principal = requireRole(authentication, Role.RESTAURANT);
-        Order order = findOrder(orderId);
+        Order order = findOrderWithLock(orderId);
         requireRestaurantOwner(order, principal);
         requireTransition(order, OrderStatus.PLACED, OrderStatus.ACCEPTED);
         order.transitionTo(OrderStatus.ACCEPTED, Instant.now());
@@ -233,12 +234,15 @@ public class OrderService {
     public OrderDetailResponse markReady(UUID orderId,
                                          Authentication authentication) {
         AuthenticatedUser principal = requireRole(authentication, Role.RESTAURANT);
-        Order order = findOrder(orderId);
+        Order order = orderRepository.findWithLockById(orderId)
+                .orElseThrow(() -> new BusinessException(
+                        HttpStatus.NOT_FOUND, "NOT_FOUND", "Order not found"));
         requireRestaurantOwner(order, principal);
         requireTransition(order, OrderStatus.ACCEPTED, OrderStatus.READY);
         order.transitionTo(OrderStatus.READY, Instant.now());
         Order saved = orderRepository.save(order);
-        if (dispatchOutboxRepository.findByOrder_Id(saved.getId()).isEmpty()) {
+        if (saved.getPaymentStatus() == PaymentStatus.PAID
+                && dispatchOutboxRepository.findByOrder_Id(saved.getId()).isEmpty()) {
             dispatchOutboxRepository.save(new DispatchOutbox(
                     saved,
                     saved.getId().toString()
@@ -253,7 +257,7 @@ public class OrderService {
     public OrderDetailResponse pickedUp(UUID orderId,
                                         Authentication authentication) {
         AuthenticatedUser principal = requireRole(authentication, Role.RIDER);
-        Order order = findOrder(orderId);
+        Order order = findOrderWithLock(orderId);
         if (!isAssignedRider(order, principal)) {
             throw new BusinessException(
                     HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -290,7 +294,7 @@ public class OrderService {
     public OrderDetailResponse cancel(UUID orderId,
                                       Authentication authentication) {
         AuthenticatedUser principal = requireRole(authentication, Role.CUSTOMER);
-        Order order = findOrder(orderId);
+        Order order = findOrderWithLock(orderId);
         if (!order.getCustomer().getId().equals(principal.getId())) {
             throw new BusinessException(
                     HttpStatus.FORBIDDEN, "FORBIDDEN",
@@ -305,7 +309,7 @@ public class OrderService {
     public OrderDetailResponse cancelByRestaurant(UUID orderId,
                                                    Authentication authentication) {
         AuthenticatedUser principal = requireRole(authentication, Role.RESTAURANT);
-        Order order = findOrder(orderId);
+        Order order = findOrderWithLock(orderId);
         requireRestaurantOwner(order, principal);
         if (order.getStatus() != OrderStatus.PLACED
                 && order.getStatus() != OrderStatus.ACCEPTED) {
@@ -329,6 +333,12 @@ public class OrderService {
 
     private Order findOrder(UUID orderId) {
         return orderRepository.findById(orderId)
+                .orElseThrow(() -> new BusinessException(
+                        HttpStatus.NOT_FOUND, "NOT_FOUND", "Order not found"));
+    }
+
+    private Order findOrderWithLock(UUID orderId) {
+        return orderRepository.findWithLockById(orderId)
                 .orElseThrow(() -> new BusinessException(
                         HttpStatus.NOT_FOUND, "NOT_FOUND", "Order not found"));
     }
