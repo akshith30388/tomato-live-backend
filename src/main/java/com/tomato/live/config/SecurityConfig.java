@@ -40,6 +40,7 @@ public class SecurityConfig {
                         .requestMatchers(
                                 "/api/auth/**",
                                 "/api/payments/webhook",
+                                "/api/eval/actors",
                                 "/docs",
                                 "/swagger-ui/**",
                                 "/v3/api-docs/**",

@@ -49,6 +49,7 @@ public class OrderService {
     private final OrderItemRepository orderItemRepository;
     private final DispatchOutboxRepository dispatchOutboxRepository;
     private final RiderRepository riderRepository;
+    private final OrderTrackingEventService trackingEventService;
 
     public OrderService(OrderRepository orderRepository,
                         RestaurantRepository restaurantRepository,
@@ -57,7 +58,8 @@ public class OrderService {
                         MenuItemRepository menuItemRepository,
                         OrderItemRepository orderItemRepository,
                         DispatchOutboxRepository dispatchOutboxRepository,
-                        RiderRepository riderRepository) {
+                        RiderRepository riderRepository,
+                        OrderTrackingEventService trackingEventService) {
         this.orderRepository = orderRepository;
         this.restaurantRepository = restaurantRepository;
         this.userRepository = userRepository;
@@ -66,6 +68,7 @@ public class OrderService {
         this.orderItemRepository = orderItemRepository;
         this.dispatchOutboxRepository = dispatchOutboxRepository;
         this.riderRepository = riderRepository;
+        this.trackingEventService = trackingEventService;
     }
 
     @Transactional
@@ -84,7 +87,6 @@ public class OrderService {
                     "BAD_REQUEST",
                     "Idempotency-Key must not exceed 255 characters");
         }
-
         if (!(authentication.getPrincipal() instanceof AuthenticatedUser principal)
                 || principal.getRole() != Role.CUSTOMER) {
             throw new BusinessException(
@@ -92,12 +94,24 @@ public class OrderService {
                     "FORBIDDEN",
                     "Only customers can create orders");
         }
+        if (request.items() == null || request.items().isEmpty()) {
+            throw new BusinessException(
+                    HttpStatus.BAD_REQUEST,
+                    "BAD_REQUEST",
+                    "At least one menu item is required");
+        }
 
         Restaurant restaurant = restaurantRepository.findById(request.restaurantId())
                 .orElseThrow(() -> new BusinessException(
                         HttpStatus.NOT_FOUND,
                         "NOT_FOUND",
                         "Restaurant not found"));
+        if ((request.deliveryLatitude() == null)
+                != (request.deliveryLongitude() == null)) {
+            throw new BusinessException(
+                    HttpStatus.BAD_REQUEST, "BAD_REQUEST",
+                    "Delivery latitude and longitude must be provided together");
+        }
         if (!restaurant.isActive()) {
             throw new BusinessException(
                     HttpStatus.CONFLICT,
@@ -114,6 +128,7 @@ public class OrderService {
         BigDecimal normalizedTotal = request.total().setScale(2);
         String requestHash = calculateRequestHash(
                 customer.getId(), restaurant.getId(), normalizedTotal,
+                request.deliveryLatitude(), request.deliveryLongitude(),
                 request.items());
 
         if (request.items() != null && !request.items().isEmpty()) {
@@ -161,9 +176,12 @@ public class OrderService {
         int inserted = entityManager.createNativeQuery("""
                 INSERT INTO orders (
                     id, customer_id, restaurant_id, status, total,
-                    idempotency_key, request_hash, created_at, updated_at
+                    idempotency_key, request_hash, created_at, updated_at,
+                    delivery_latitude, delivery_longitude
                 )
-                VALUES (?, ?, ?, 'PLACED', ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, 'PLACED', ?, ?, ?, ?, ?,
+                        CAST(? AS NUMERIC(10,7)),
+                        CAST(? AS NUMERIC(10,7)))
                 ON CONFLICT (customer_id, idempotency_key) DO NOTHING
                 """)
                 .setParameter(1, orderId)
@@ -174,6 +192,8 @@ public class OrderService {
                 .setParameter(6, requestHash)
                 .setParameter(7, now)
                 .setParameter(8, now)
+                .setParameter(9, request.deliveryLatitude())
+                .setParameter(10, request.deliveryLongitude())
                 .executeUpdate();
 
         var persisted = orderRepository
@@ -227,7 +247,9 @@ public class OrderService {
         requireRestaurantOwner(order, principal);
         requireTransition(order, OrderStatus.PLACED, OrderStatus.ACCEPTED);
         order.transitionTo(OrderStatus.ACCEPTED, Instant.now());
-        return toDetailResponse(orderRepository.save(order));
+        Order saved = orderRepository.save(order);
+        publishTrackingUpdate(saved);
+        return toDetailResponse(saved);
     }
 
     @Transactional
@@ -241,6 +263,7 @@ public class OrderService {
         requireTransition(order, OrderStatus.ACCEPTED, OrderStatus.READY);
         order.transitionTo(OrderStatus.READY, Instant.now());
         Order saved = orderRepository.save(order);
+        publishTrackingUpdate(saved);
         if (saved.getPaymentStatus() == PaymentStatus.PAID
                 && dispatchOutboxRepository.findByOrder_Id(saved.getId()).isEmpty()) {
             dispatchOutboxRepository.save(new DispatchOutbox(
@@ -265,7 +288,9 @@ public class OrderService {
         }
         requireTransition(order, OrderStatus.READY, OrderStatus.PICKED_UP);
         order.transitionTo(OrderStatus.PICKED_UP, Instant.now());
-        return toDetailResponse(orderRepository.save(order));
+        Order saved = orderRepository.save(order);
+        publishTrackingUpdate(saved);
+        return toDetailResponse(saved);
     }
 
     @Transactional
@@ -287,7 +312,9 @@ public class OrderService {
                     rider.decrementActiveDeliveries();
                     riderRepository.save(rider);
                 });
-        return toDetailResponse(orderRepository.save(order));
+        Order saved = orderRepository.save(order);
+        publishTrackingUpdate(saved);
+        return toDetailResponse(saved);
     }
 
     @Transactional
@@ -302,7 +329,9 @@ public class OrderService {
         }
         requireTransition(order, OrderStatus.PLACED, OrderStatus.CANCELLED);
         order.transitionTo(OrderStatus.CANCELLED, Instant.now());
-        return toDetailResponse(orderRepository.save(order));
+        Order saved = orderRepository.save(order);
+        publishTrackingUpdate(saved);
+        return toDetailResponse(saved);
     }
 
     @Transactional
@@ -318,7 +347,9 @@ public class OrderService {
                     "Restaurant cannot cancel order after it is ready");
         }
         order.transitionTo(OrderStatus.CANCELLED, Instant.now());
-        return toDetailResponse(orderRepository.save(order));
+        Order saved = orderRepository.save(order);
+        publishTrackingUpdate(saved);
+        return toDetailResponse(saved);
     }
 
     private AuthenticatedUser requireRole(Authentication authentication, Role role) {
@@ -361,6 +392,11 @@ public class OrderService {
                     HttpStatus.FORBIDDEN, "FORBIDDEN",
                     "You do not own this restaurant");
         }
+    }
+
+    private void publishTrackingUpdate(Order order) {
+        trackingEventService.orderChanged(
+                order.getId(), order.getStatus(), order.getAssignedRiderId());
     }
 
     private void requireTransition(Order order,
@@ -418,10 +454,14 @@ public class OrderService {
     private String calculateRequestHash(UUID customerId,
                                         UUID restaurantId,
                                         BigDecimal total,
+                                        BigDecimal deliveryLatitude,
+                                        BigDecimal deliveryLongitude,
                                         List<OrderItemRequest> items) {
         String payload = "customer=" + customerId
                 + "|restaurant=" + restaurantId
-                + "|total=" + total.toPlainString();
+                + "|total=" + total.toPlainString()
+                + "|deliveryLatitude=" + deliveryLatitude
+                + "|deliveryLongitude=" + deliveryLongitude;
         if (items != null) {
             String itemsPayload = items.stream()
                     .sorted((left, right) ->

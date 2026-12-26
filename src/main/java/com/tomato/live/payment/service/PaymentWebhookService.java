@@ -21,6 +21,7 @@ import java.util.UUID;
 @Service
 public class PaymentWebhookService {
     private static final String SUCCEEDED_EVENT = "payment.succeeded";
+    private static final String FAILED_EVENT = "payment.failed";
 
     private final OrderRepository orderRepository;
     private final PaymentWebhookEventRepository eventRepository;
@@ -36,14 +37,16 @@ public class PaymentWebhookService {
 
     @Transactional
     public PaymentWebhookResponse process(PaymentWebhookPayload payload) {
-        if (!SUCCEEDED_EVENT.equals(payload.type())) {
+        if (!SUCCEEDED_EVENT.equals(payload.type())
+                && !FAILED_EVENT.equals(payload.type())) {
             return new PaymentWebhookResponse("ignored");
         }
-        validateSuccessPayload(payload);
+        validatePaymentPayload(payload);
 
         var existingEvent = eventRepository.findById(payload.eventId());
         if (existingEvent.isPresent()) {
             verifyDuplicateMatches(existingEvent.get().getOrderId(),
+                    existingEvent.get().getEventType(),
                     existingEvent.get().getAmount(), payload);
             return new PaymentWebhookResponse("duplicate");
         }
@@ -57,23 +60,35 @@ public class PaymentWebhookService {
                     HttpStatus.CONFLICT, "PAYMENT_AMOUNT_MISMATCH",
                     "Payment amount does not match the order total");
         }
-        if (order.getStatus() == OrderStatus.CANCELLED
-                || order.getPaymentStatus() == PaymentStatus.REFUNDED) {
+        if (SUCCEEDED_EVENT.equals(payload.type())
+                && (order.getStatus() == OrderStatus.CANCELLED
+                || order.getPaymentStatus() == PaymentStatus.REFUNDED)) {
             throw new BusinessException(
                     HttpStatus.CONFLICT, "ORDER_NOT_PAYABLE",
                     "The order cannot be marked as paid");
         }
 
         int inserted = eventRepository.insertIfAbsent(
-                payload.eventId(), payload.orderId(), payload.amount(),
+                payload.eventId(), payload.orderId(), payload.type(),
+                payload.amount(),
                 Instant.now());
         if (inserted == 0) {
             var conflictingEvent = eventRepository.findById(payload.eventId())
                     .orElseThrow(() -> new IllegalStateException(
                             "Payment event conflict was not visible"));
             verifyDuplicateMatches(conflictingEvent.getOrderId(),
+                    conflictingEvent.getEventType(),
                     conflictingEvent.getAmount(), payload);
             return new PaymentWebhookResponse("duplicate");
+        }
+
+        if (FAILED_EVENT.equals(payload.type())) {
+            if (order.getPaymentStatus() == PaymentStatus.PAID
+                    || order.getPaymentStatus() == PaymentStatus.REFUNDED) {
+                return new PaymentWebhookResponse("ignored");
+            }
+            order.markPaymentFailed(Instant.now());
+            return new PaymentWebhookResponse("processed");
         }
 
         order.markPaid(Instant.now());
@@ -83,19 +98,21 @@ public class PaymentWebhookService {
         return new PaymentWebhookResponse("processed");
     }
 
-    private void validateSuccessPayload(PaymentWebhookPayload payload) {
+    private void validatePaymentPayload(PaymentWebhookPayload payload) {
         if (payload.orderId() == null || payload.amount() == null
                 || payload.amount().compareTo(BigDecimal.ZERO) <= 0) {
             throw new BusinessException(
                     HttpStatus.BAD_REQUEST, "INVALID_PAYMENT_EVENT",
-                    "A successful payment event requires an order ID and positive amount");
+                    "A payment event requires an order ID and positive amount");
         }
     }
 
     private void verifyDuplicateMatches(UUID storedOrderId,
+                                        String storedEventType,
                                         BigDecimal storedAmount,
                                         PaymentWebhookPayload payload) {
         if (!storedOrderId.equals(payload.orderId())
+                || !storedEventType.equals(payload.type())
                 || storedAmount.compareTo(payload.amount()) != 0) {
             throw new BusinessException(
                     HttpStatus.CONFLICT, "PAYMENT_EVENT_ID_CONFLICT",

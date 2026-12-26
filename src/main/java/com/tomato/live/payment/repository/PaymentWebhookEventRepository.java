@@ -16,15 +16,16 @@ public interface PaymentWebhookEventRepository
     @Modifying
     @Query(value = """
             INSERT INTO payment_webhook_events (
-                event_id, order_id, amount, processed_at
+                event_id, order_id, event_type, amount, processed_at
             )
             VALUES (
-                :eventId, :orderId, :amount, :processedAt
+                :eventId, :orderId, :eventType, :amount, :processedAt
             )
             ON CONFLICT (event_id) DO NOTHING
             """, nativeQuery = true)
     int insertIfAbsent(@Param("eventId") String eventId,
                        @Param("orderId") UUID orderId,
+                       @Param("eventType") String eventType,
                        @Param("amount") BigDecimal amount,
                        @Param("processedAt") Instant processedAt);
 }

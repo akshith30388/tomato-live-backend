@@ -9,6 +9,7 @@ import com.tomato.live.common.enums.PaymentStatus;
 import com.tomato.live.dispatch.service.DispatchOutboxRetryService;
 import com.tomato.live.order.entity.Order;
 import com.tomato.live.order.repository.OrderRepository;
+import com.tomato.live.order.service.OrderTrackingEventService;
 import com.tomato.live.rider.dto.RiderOfferResponse;
 import com.tomato.live.rider.dto.RiderOffersResponse;
 import com.tomato.live.rider.entity.Rider;
@@ -32,6 +33,7 @@ public class RiderOfferService {
     private final OrderRepository orderRepository;
     private final RiderLocationStore locationStore;
     private final DispatchOutboxRetryService dispatchOutboxRetryService;
+    private final OrderTrackingEventService trackingEventService;
     private final double dispatchRadiusKm;
 
     public RiderOfferService(RiderOfferRepository offerRepository,
@@ -39,6 +41,7 @@ public class RiderOfferService {
                              OrderRepository orderRepository,
                              RiderLocationStore locationStore,
                              DispatchOutboxRetryService dispatchOutboxRetryService,
+                             OrderTrackingEventService trackingEventService,
                              @Value("${app.dispatch.radius-km:10}")
                              double dispatchRadiusKm) {
         this.offerRepository = offerRepository;
@@ -46,6 +49,7 @@ public class RiderOfferService {
         this.orderRepository = orderRepository;
         this.locationStore = locationStore;
         this.dispatchOutboxRetryService = dispatchOutboxRetryService;
+        this.trackingEventService = trackingEventService;
         if (dispatchRadiusKm <= 0) {
             throw new IllegalArgumentException(
                     "Dispatch radius must be greater than zero");
@@ -79,10 +83,11 @@ public class RiderOfferService {
         Instant staleCutoff = now.minusSeconds(60);
         for (UUID riderId : riderIds) {
             Rider rider = riderRepository.findWithLockById(riderId).orElse(null);
+            var location = locationStore.findLocation(riderId).orElse(null);
             if (rider == null
                     || rider.getAvailability() != RiderAvailability.ONLINE
-                    || rider.getLastSeenAt() == null
-                    || !rider.getLastSeenAt().isAfter(staleCutoff)
+                    || location == null
+                    || !location.lastUpdatedAt().isAfter(staleCutoff)
                     || !rider.hasCapacity()
                     || offerRepository.existsByOrder_IdAndRider_Id(
                             orderId, riderId)) {
@@ -159,7 +164,11 @@ public class RiderOfferService {
         lockedRider.incrementActiveDeliveries();
         riderRepository.save(lockedRider);
         lockedOrder.setAssignedRiderId(lockedRider.getId());
-        orderRepository.save(lockedOrder);
+        Order assignedOrder = orderRepository.save(lockedOrder);
+        trackingEventService.orderChanged(
+                assignedOrder.getId(),
+                assignedOrder.getStatus(),
+                assignedOrder.getAssignedRiderId());
     }
 
     @Transactional(noRollbackFor = OfferExpiredException.class)

@@ -10,6 +10,7 @@ import com.tomato.live.order.entity.Order;
 import com.tomato.live.order.repository.OrderItemRepository;
 import com.tomato.live.order.repository.OrderRepository;
 import com.tomato.live.order.service.OrderService;
+import com.tomato.live.order.service.OrderTrackingEventService;
 import com.tomato.live.restaurant.entity.Restaurant;
 import com.tomato.live.restaurant.repository.MenuItemRepository;
 import com.tomato.live.restaurant.repository.RestaurantRepository;
@@ -74,7 +75,8 @@ class OrderPaymentDispatchGateTest {
                 mock(MenuItemRepository.class),
                 orderItemRepository(),
                 outboxRepository,
-                mock(RiderRepository.class));
+                mock(RiderRepository.class),
+                mock(OrderTrackingEventService.class));
         authentication = mock(Authentication.class);
         when(authentication.getPrincipal()).thenReturn(new AuthenticatedUser(
                 ownerId, "owner@example.com", Role.RESTAURANT));

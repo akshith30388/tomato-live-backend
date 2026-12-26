@@ -1,10 +1,10 @@
 # Tomato Live Backend
 
-Tomato Live is a modular-monolith Spring Boot backend for food ordering and
-initial delivery dispatch. It supports JWT authentication, restaurant and menu
-management, customer orders, order lifecycle transitions, rider availability,
-Redis GEO location storage, signed payment webhooks and RabbitMQ dispatch
-infrastructure.
+Tomato Live is a modular-monolith Spring Boot backend for food ordering,
+payment-gated rider dispatch and live delivery tracking. It supports JWT
+authentication, restaurant and menu management, customer orders, rider
+availability and GPS ingestion, Redis GEO location storage, customer tracking
+and ETA, SSE updates, signed payment webhooks and RabbitMQ dispatch.
 
 ## Current implementation status
 
@@ -15,13 +15,14 @@ infrastructure.
 | Customer order creation and history | Implemented |
 | Order lifecycle and cancellation | Implemented |
 | Rider profile and availability | Implemented |
-| Redis rider location abstraction | GEO discovery and online/freshness filtering implemented; Redis was unavailable during the latest runtime audit |
-| RabbitMQ dispatch and transactional outbox | Durable topology and asynchronous publish/consume verified against local RabbitMQ 4.4.2; nack/return and broker DLQ integration tests remain Docker-gated |
-| Rider offers and assignment | Distance-ranked offers, persisted expiry, single active offer and capacity locking implemented; PostgreSQL concurrency test requires Docker |
-| Payment webhooks | HMAC-SHA256 verification, replay-window validation, event idempotency, exact order-amount validation and transactional payment/outbox updates implemented |
-| Live tracking | Not implemented |
-| AI support | Not implemented |
-| Deployment | Not implemented |
+| Redis rider location abstraction | GEO discovery, latest coordinates, timestamped freshness and 60-second offline handling implemented |
+| RabbitMQ dispatch and transactional outbox | Durable topology, asynchronous publish/consume, nack/return and broker DLQ integration tests verified with Docker/Testcontainers |
+| Rider offers and assignment | Distance-ranked offers, persisted expiry, single active offer and capacity locking verified with PostgreSQL Testcontainers |
+| Payment webhooks | HMAC-SHA256 verification, replay-window validation, event idempotency, exact order-amount validation and transactional payment/outbox updates verified |
+| Live tracking | Owner/authorized-role REST tracking, stage-aware ETA and asynchronous SSE updates implemented |
+| AI customer support | Read-only, owner-scoped order context; configurable OpenAI-compatible provider is opt-in, with explicit local fallback and evidence-based delay classification |
+| Evaluation API | `POST /api/eval/actors` implemented behind `app.eval.enabled=true` (`EVAL_ENABLED=true`) |
+| Deployment | Ready for container/env-based deployment; not publicly deployed |
 
 ## Technology
 
@@ -57,6 +58,9 @@ flowchart LR
         Restaurants["Restaurant + Menu Module"]
         Orders["Order Management Module"]
         Riders["Rider Management Module"]
+        Tracking["Order Tracking + ETA"]
+        Support["Customer Support Module"]
+        SSE["SSE Subscriber Hub"]
         Dispatch["Dispatch Module"]
         Outbox["Dispatch Outbox"]
         Publisher["Outbox Publisher"]
@@ -67,7 +71,9 @@ flowchart LR
     PG["PostgreSQL 18<br/>Source of Truth"]
     Flyway["Flyway Migrations"]
     Redis["Redis GEO + Availability"]
+    CustomerStream["Customer SSE Client"]
     Rabbit["RabbitMQ"]
+    AiProvider["Configured OpenAI-compatible endpoint<br/>disabled by default"]
     Queue["tomato.dispatch.ready"]
     DeadLetter["tomato.dispatch.dead"]
 
@@ -89,7 +95,7 @@ flowchart LR
     Flyway --> PG
     Outbox --> PG
 
-    Orders -->|READY creates outbox row in same transaction| Outbox
+    Orders -->|READY + PAID creates or queues outbox row| Outbox
     Publisher -->|Claim due rows with SKIP LOCKED| Outbox
     Publisher -->|Persistent JSON + correlated confirm| Rabbit
     Rabbit --> Queue
@@ -101,6 +107,14 @@ flowchart LR
     Offers --> Riders
     Riders --> Redis
     Redis -->|Nearby ONLINE rider IDs| Offers
+    Riders -->|Location events| Tracking
+    Tracking --> Redis
+    Orders -->|After-commit status events| SSE
+    Tracking -->|Authorized snapshots| CustomerStream
+    SSE -->|Status + rider location| CustomerStream
+    Support -->|Owner-scoped, read-only context| PG
+    Support -->|Fresh ETA only; no raw coordinates| Tracking
+    Support -.->|Only when explicitly enabled| AiProvider
 ```
 
 Legend:
@@ -108,6 +122,9 @@ Legend:
 - Solid PostgreSQL and application relationships are implemented.
 - Redis and RabbitMQ require running services for full runtime verification.
 - PostgreSQL is the source of truth; the concurrency test is Docker-gated.
+- Rider GPS points and timestamps are held in Redis to avoid PostgreSQL writes
+  for five-second GPS pings; order ownership, assignment and capacity remain
+  in PostgreSQL.
 
 ### Synchronous REST flow
 
@@ -117,9 +134,9 @@ controllers. The caller receives an HTTP response from the application.
 
 ### Asynchronous dispatch flow
 
-The REST order flow persists a dispatch outbox row in the same transaction
-that marks an order READY. It does not search for riders or call RabbitMQ in
-the request thread. `DispatchOutboxPublisher` claims due rows with
+When the order is both READY and PAID, the REST order/payment flow persists or
+queues a dispatch outbox row in the same transaction. It does not search for
+riders or call RabbitMQ in the request thread. `DispatchOutboxPublisher` claims due rows with
 `FOR UPDATE SKIP LOCKED`, publishes persistent JSON, and marks a row published
 only after a positive publisher confirm and no mandatory return.
 `DispatchConsumer` performs rider selection asynchronously. No-rider outcomes
@@ -138,6 +155,7 @@ pre-existing main queue's durable declaration is unchanged.
 | `order` | Idempotency, order retrieval, items and lifecycle |
 | `rider` | Availability, GPS location, capacity and offers |
 | `dispatch` | RabbitMQ configuration, outbox and consumer |
+| `support` | Customer-only read-only order assistance and optional AI provider |
 | `common` | Enums, exceptions and shared responses |
 | `config` | Security and OpenAPI configuration |
 
@@ -150,6 +168,9 @@ Flyway migrations are:
 - V3: menus, order items, lifecycle fields, riders, offers and outbox
 - V4: assignment capacity and single accepted offer guards
 - V5: one active offer per order and an index for due outbox work
+- V6: payment webhook idempotency events
+- V7: optional customer delivery coordinates for post-pickup ETA
+- V8: payment webhook event types, preserving existing event records as successes
 
 PostgreSQL is the source of truth for users, ownership, orders, lifecycle,
 menus, riders, offers and dispatch work.
@@ -170,23 +191,22 @@ Important constraints include:
 ## Redis design
 
 `RiderLocationStore` is the service abstraction. `RedisRiderLocationStore`
-uses Redis:
+uses Redis for all GPS ping data. Pings are expected every 5 seconds and do
+not update the PostgreSQL rider row:
 
-- GEO key for latitude/longitude
-- Hash for rider availability
-- Sorted set for last-seen timestamps
+| Key | Type | Member/value |
+|---|---|---|
+| `tomato:riders:geo` | GEO sorted set | Rider UUID mapped to longitude/latitude |
+| `tomato:riders:coordinates` | Hash | Rider UUID mapped to exact `latitude,longitude` |
+| `tomato:riders:availability` | Hash | Rider UUID mapped to `ONLINE` or `OFFLINE` |
+| `tomato:riders:last-seen` | Sorted set | Rider UUID scored by last-update epoch milliseconds |
 
-Location ping updates:
-
-1. Update the PostgreSQL rider mirror.
-2. Add the rider to the Redis GEO key.
-3. Update availability.
-4. Update the last-seen sorted set.
-
-Stale riders are marked offline after 60 seconds. Nearby search uses a
-configurable radius (`DISPATCH_RADIUS_KM`, default 10 km), Redis
-ascending-distance order and both Redis and PostgreSQL freshness/availability
-checks.
+Riders are stale after 60 seconds. A scheduled task marks stale riders offline
+in Redis and synchronizes only their availability in PostgreSQL. Nearby
+dispatch uses Redis distance ordering, availability and timestamp, then locks
+the PostgreSQL rider row to enforce persisted availability and capacity. The
+last known location remains available to tracking with `locationFresh=false`
+after it becomes stale.
 
 Redis runtime operations are not claimed verified unless Redis is running.
 
@@ -280,13 +300,25 @@ Supported success payload:
 }
 ```
 
-Only `payment.succeeded` changes order payment state. The service verifies the
-order and exact amount, stores the provider event ID idempotently, marks the
-order PAID, and creates or re-queues the existing dispatch outbox row when the
-order is READY—all in one PostgreSQL transaction. Repeated matching event IDs
-are acknowledged as duplicates; reuse with different order or amount data
-returns a conflict. Other valid event types are acknowledged with status
-`ignored`.
+Supported failure payload:
+
+```json
+{
+  "eventId": "provider-failure-event-id",
+  "type": "payment.failed",
+  "orderId": "order-uuid",
+  "amount": 24.50
+}
+```
+
+`payment.succeeded` and `payment.failed` require an order ID and positive,
+exact order amount, and their event IDs and types are persisted idempotently.
+A success marks an eligible order PAID and creates or re-queues the dispatch
+outbox row when the order is READY—all in one PostgreSQL transaction. A
+failure marks a pending payment FAILED and never creates dispatch work. A late
+failure cannot downgrade a PAID or REFUNDED order. Repeated matching event IDs
+are acknowledged as duplicates; reuse with different type, order, or amount
+returns a conflict. Other valid event types are acknowledged as `ignored`.
 
 ## Rider dispatch sequence
 
@@ -343,6 +375,7 @@ src/main/java/com/tomato/live/
 ├── payment/
 ├── rider/
 ├── dispatch/
+├── support/
 ├── common/
 ├── config/
 └── TomatoLiveBackendApplication.java
@@ -357,7 +390,10 @@ docs/
 ├── DAY2_SWAGGER_TESTING_GUIDE.md
 ├── DAY2_ARCHITECTURE_EXPLANATION.md
 ├── DAY3_SWAGGER_TESTING_GUIDE.md
-└── DAY3_ARCHITECTURE_EXPLANATION.md
+├── DAY3_ARCHITECTURE_EXPLANATION.md
+├── DAY5_SWAGGER_TESTING_GUIDE.md
+├── DAY5_ARCHITECTURE_EXPLANATION.md
+└── DAY6_AI_SUPPORT_GUIDE.md
 ```
 
 ## API documentation
@@ -374,6 +410,24 @@ Manual workflows:
 
 The payment webhook is documented under the **Payments** tag; it does not use
 JWT Bearer authentication, but every request must have a valid `X-Signature`.
+Day 5 tracking endpoints are under **Orders**:
+
+- `GET /api/orders/{orderId}/tracking`
+- `GET /api/orders/{orderId}/tracking/stream` (`text/event-stream`)
+
+See [Day 5 architecture](docs/DAY5_ARCHITECTURE_EXPLANATION.md) and
+[Day 5 Swagger testing](docs/DAY5_SWAGGER_TESTING_GUIDE.md).
+
+Customer support is under **Customer Support**:
+
+- `POST /api/support/chat` (JWT required; customers only)
+
+When no order ID is supplied, the endpoint uses at most five recent orders
+belonging to the authenticated customer. A specific order ID is resolved with
+the same owner constraint; another customer's order returns `404`. AI is off
+by default and the response identifies whether it used AI or the local
+rule-based fallback. See the
+[Day 6 AI support guide](docs/DAY6_AI_SUPPORT_GUIDE.md).
 
 ## Local setup
 
@@ -387,6 +441,8 @@ password through `DB_PASSWORD`. `DB_URL` and `DB_USERNAME` can override them.
 $env:DB_PASSWORD="<local-password>"
 $env:JWT_SECRET="<at-least-32-random-characters>"
 $env:PAYMENT_WEBHOOK_SECRET="<provider-webhook-secret>"
+$env:AVERAGE_RIDER_SPEED_KMH="20"
+$env:SUPPORT_AI_ENABLED="false"
 $env:SERVER_PORT="18082"
 .\mvnw.cmd spring-boot:run
 ```
@@ -435,10 +491,17 @@ listener flag.
 | `RABBITMQ_PASSWORD` | RabbitMQ password |
 | `DISPATCH_ENABLED` | Enable dispatch consumer |
 | `DISPATCH_RADIUS_KM` | Rider search radius in kilometers (default: `10`) |
+| `AVERAGE_RIDER_SPEED_KMH` | ETA speed assumption in km/h (default: `20`) |
 | `JWT_SECRET` | JWT signing secret |
 | `JWT_EXPIRATION_MS` | JWT lifetime in milliseconds |
 | `PAYMENT_WEBHOOK_SECRET` | HMAC secret used to verify payment provider webhooks |
 | `PAYMENT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS` | Allowed webhook timestamp age/future skew (default: `300`) |
+| `SUPPORT_AI_ENABLED` | Enable the configured OpenAI-compatible support provider (default: `false`) |
+| `SUPPORT_AI_BASE_URL` | Provider base URL; default local endpoint `http://localhost:11434/v1` |
+| `SUPPORT_AI_MODEL` | Provider model name |
+| `SUPPORT_AI_API_KEY` | Optional provider key; do not commit or log it |
+| `SUPPORT_AI_CONNECT_TIMEOUT` | Provider connection timeout (default: `2s`) |
+| `SUPPORT_AI_RESPONSE_TIMEOUT` | Provider response timeout (default: `15s`) |
 
 ## Database migrations
 
@@ -448,8 +511,9 @@ listener flag.
 ```
 
 Never edit an applied migration. Add new versioned migrations.
-Migration V6 adds the `payment_webhook_events` idempotency table; migrations
-V1–V5 remain unchanged.
+Migration V6 adds the `payment_webhook_events` idempotency table. Day 5 adds
+V7 for optional delivery coordinates; V8 adds webhook event types.
+Migrations V1–V7 remain unchanged.
 
 ## Testing
 
@@ -459,34 +523,56 @@ Run non-Docker tests:
 .\mvnw.cmd "-Dtest=AuthServiceTest,JwtServiceTest,TomatoLiveBackendApplicationTests,RiderDomainTest,OrderStateTest" test
 ```
 
-Run the focused payment and Day 3 dispatch tests (PostgreSQL-backed tests are
+Run the focused payment, dispatch and Day 5 tests (container-backed tests are
 skipped automatically when Docker is unavailable):
 
 ```powershell
-.\mvnw.cmd "-Dtest=PaymentWebhookSignatureVerifierTest,PaymentWebhookServiceTest,PaymentWebhookPostgresTest,OrderPaymentDispatchGateTest,DispatchOutboxPublisherTest,DispatchConsumerTest,RiderOfferDispatchTest,RiderDispatchConcurrencyPostgresTest" test
+.\mvnw.cmd "-Dtest=PaymentWebhookSignatureVerifierTest,PaymentWebhookServiceTest,PaymentWebhookPostgresTest,OrderPaymentDispatchGateTest,DispatchOutboxPublisherTest,DispatchConsumerTest,RiderOfferDispatchTest,RiderDispatchConcurrencyPostgresTest,EtaCalculatorTest,OrderTrackingServiceTest,OrderTrackingEventServiceTest,RiderLocationIngestionTest,RedisRiderLocationStoreTest,RedisRiderLocationIntegrationTest" test
+```
+
+Run the customer-support, order-pricing, and OpenAPI tests:
+
+```powershell
+.\mvnw.cmd "-Dtest=SupportServiceTest,SupportContextServiceTest,OpenAiCompatibleSupportAiClientTest,OrderServiceTest,TomatoLiveBackendApplicationTests" test
 ```
 
 With Docker available, run the full Testcontainers suite:
 
 ```powershell
-.\mvnw.cmd test
+.\mvnw.cmd clean test
+.\mvnw.cmd clean verify
 ```
+
+The PostgreSQL-backed `OrderIdempotencyPostgresTest` starts the full
+application, including scheduled offer expiry. Testcontainers stops its
+database after the class; leaving that Spring context cached allowed the
+scheduler to query the stopped database (`SQLState 08006`). The test now marks
+that context dirty after the class so Spring shuts the scheduler down before
+the container is removed. Production scheduling remains enabled.
 
 ## Known limitations
 
 - Redis runtime assignment requires Redis; an unavailable Redis service prevents rider location discovery.
 - The local RabbitMQ connection, durable topology, and dispatch delivery were verified; NACK/return and DLQ failure-path tests require Docker/Testcontainers.
 - PostgreSQL row-lock concurrency tests require Docker/Testcontainers.
-- Payment collection, provider-specific payment initiation, refunds and reconciliation are not implemented.
-- Live tracking and AI support are not implemented.
+- Provider-specific payment initiation, refunds and reconciliation are not implemented. The backend receives signed `payment.succeeded` and `payment.failed` webhooks but does not create a checkout/session with a payment provider.
+- Customer delivery coordinates are optional for backwards-compatible order
+  creation; a post-pickup ETA is unavailable when those coordinates are absent.
+- Redis GEO integration tests are Docker-gated; the unit suite does not verify
+  that a separately configured production Redis endpoint is healthy.
+- SSE subscribers are held in process memory. Run one application instance or
+  add a shared event relay before horizontal scaling.
+- Support conversations are stateless and are not persisted. With AI enabled,
+  the customer's question and minimized order/menu facts are sent to the
+  configured provider. Use an approved local/private endpoint when this data
+  must not leave your environment.
+- Support AI is disabled by default. The built-in fallback reports available
+  order/payment/ETA facts but is not a generative model.
 - Rider capacity updates have no dedicated management API yet.
-- Dispatch is triggered by READY orders; payment processing is not implemented and does not gate this Day 3 flow.
+- Dispatch requires both a READY order and confirmed payment.
 
 ## Future roadmap
 
-- Payment webhook verification
-- Live delivery tracking
 - Production Redis health and monitoring
 - Rider acceptance API testing at scale
-- SSE or WebSocket tracking
-- AI customer support using order data
+- Persisted support conversations, if product requirements later require them

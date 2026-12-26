@@ -56,7 +56,7 @@ class PaymentWebhookServiceTest {
         when(restaurant.getLatitude()).thenReturn(new BigDecimal("17.38"));
         when(restaurant.getLongitude()).thenReturn(new BigDecimal("78.48"));
         when(eventRepository.insertIfAbsent(
-                any(), any(), any(), any())).thenReturn(1);
+                any(), any(), any(), any(), any())).thenReturn(1);
         when(outboxRepository.findWithLockByOrder_Id(orderId))
                 .thenReturn(Optional.empty());
     }
@@ -69,7 +69,8 @@ class PaymentWebhookServiceTest {
         assertEquals("processed", response.status());
         verify(order).markPaid(any());
         verify(eventRepository).insertIfAbsent(
-                eq("evt-success"), eq(orderId), eq(new BigDecimal("24.50")), any());
+                eq("evt-success"), eq(orderId), eq("payment.succeeded"),
+                eq(new BigDecimal("24.50")), any());
         verify(outboxRepository).save(any(DispatchOutbox.class));
     }
 
@@ -89,6 +90,7 @@ class PaymentWebhookServiceTest {
     void duplicateEventIsIdempotent() {
         PaymentWebhookEvent existing = mock(PaymentWebhookEvent.class);
         when(existing.getOrderId()).thenReturn(orderId);
+        when(existing.getEventType()).thenReturn("payment.succeeded");
         when(existing.getAmount()).thenReturn(new BigDecimal("24.50"));
         when(eventRepository.findById("evt-duplicate"))
                 .thenReturn(Optional.of(existing));
@@ -106,6 +108,7 @@ class PaymentWebhookServiceTest {
     void rejectsDuplicateEventIdWithDifferentPaymentData() {
         PaymentWebhookEvent existing = mock(PaymentWebhookEvent.class);
         when(existing.getOrderId()).thenReturn(orderId);
+        when(existing.getEventType()).thenReturn("payment.succeeded");
         when(existing.getAmount()).thenReturn(new BigDecimal("24.50"));
         when(eventRepository.findById("evt-reused"))
                 .thenReturn(Optional.of(existing));
@@ -127,7 +130,7 @@ class PaymentWebhookServiceTest {
 
         assertEquals("PAYMENT_AMOUNT_MISMATCH", exception.getErrorCode());
         verify(eventRepository, never()).insertIfAbsent(
-                any(), any(), any(), any());
+                any(), any(), any(), any(), any());
         verify(order, never()).markPaid(any());
         verify(outboxRepository, never()).save(any(DispatchOutbox.class));
     }
@@ -144,7 +147,55 @@ class PaymentWebhookServiceTest {
 
         assertEquals("ORDER_NOT_FOUND", exception.getErrorCode());
         verify(eventRepository, never()).insertIfAbsent(
-                any(), any(), any(), any());
+                any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void failedPaymentUpdatesPendingOrderWithoutCreatingDispatch() {
+        PaymentWebhookPayload failure = new PaymentWebhookPayload(
+                "evt-failure", "payment.failed", orderId,
+                new BigDecimal("24.50"));
+
+        var response = service.process(failure);
+
+        assertEquals("processed", response.status());
+        verify(order).markPaymentFailed(any());
+        verify(eventRepository).insertIfAbsent(
+                eq("evt-failure"), eq(orderId), eq("payment.failed"),
+                eq(new BigDecimal("24.50")), any());
+        verify(outboxRepository, never()).save(any(DispatchOutbox.class));
+        verify(order, never()).markPaid(any());
+    }
+
+    @Test
+    void lateFailedPaymentCannotDowngradePaidOrder() {
+        when(order.getPaymentStatus()).thenReturn(PaymentStatus.PAID);
+
+        var response = service.process(new PaymentWebhookPayload(
+                "evt-late-failure", "payment.failed", orderId,
+                new BigDecimal("24.50")));
+
+        assertEquals("ignored", response.status());
+        verify(order, never()).markPaymentFailed(any());
+        verify(order, never()).markPaid(any());
+    }
+
+    @Test
+    void duplicateEventIdCannotBeReusedForAnotherEventType() {
+        PaymentWebhookEvent existing = mock(PaymentWebhookEvent.class);
+        when(existing.getOrderId()).thenReturn(orderId);
+        when(existing.getEventType()).thenReturn("payment.succeeded");
+        when(existing.getAmount()).thenReturn(new BigDecimal("24.50"));
+        when(eventRepository.findById("evt-same-id"))
+                .thenReturn(Optional.of(existing));
+
+        BusinessException exception = assertThrows(
+                BusinessException.class,
+                () -> service.process(new PaymentWebhookPayload(
+                        "evt-same-id", "payment.failed", orderId,
+                        new BigDecimal("24.50"))));
+
+        assertEquals("PAYMENT_EVENT_ID_CONFLICT", exception.getErrorCode());
     }
 
     @Test
@@ -155,7 +206,7 @@ class PaymentWebhookServiceTest {
         assertEquals("ignored", response.status());
         verify(orderRepository, never()).findWithLockById(any());
         verify(eventRepository, never()).insertIfAbsent(
-                any(), any(), any(), any());
+                any(), any(), any(), any(), any());
     }
 
     private PaymentWebhookPayload successEvent(String eventId,

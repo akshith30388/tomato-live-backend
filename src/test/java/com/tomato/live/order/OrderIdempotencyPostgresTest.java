@@ -1,10 +1,14 @@
 
 package com.tomato.live.order;
 
+import com.tomato.live.common.exception.BusinessException;
+import com.tomato.live.support.service.SupportContext;
+import com.tomato.live.support.service.SupportContextService;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -20,9 +24,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.IntStream;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 @SpringBootTest
 @Testcontainers(disabledWithoutDocker = true)
+@DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
 class OrderIdempotencyPostgresTest {
 
     @Container
@@ -43,6 +50,9 @@ class OrderIdempotencyPostgresTest {
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @Autowired
+    private SupportContextService supportContextService;
 
     @Test
     void concurrentInsertsCreateOnlyOneOrderForCustomerAndKey() throws Exception {
@@ -120,5 +130,80 @@ class OrderIdempotencyPostgresTest {
         );
 
         assertEquals(1, count);
+    }
+
+    @Test
+    void supportContextUsesOnlyTheAuthenticatedCustomersOrders() {
+        UUID customerId = UUID.randomUUID();
+        UUID anotherCustomerId = UUID.randomUUID();
+        UUID restaurantId = UUID.randomUUID();
+        UUID menuItemId = UUID.randomUUID();
+        UUID customerOrderId = UUID.randomUUID();
+        UUID anotherOrderId = UUID.randomUUID();
+        Instant now = Instant.now();
+        Timestamp timestamp = Timestamp.from(now);
+
+        insertCustomer(customerId, timestamp);
+        insertCustomer(anotherCustomerId, timestamp);
+        jdbcTemplate.update("""
+                INSERT INTO restaurants (
+                    id, name, email, address, latitude, longitude,
+                    active, created_at, updated_at
+                ) VALUES (?, 'Test Restaurant', ?, 'Private address',
+                          17.38, 78.48, true, ?, ?)
+                """,
+                restaurantId, "restaurant-" + restaurantId + "@example.com",
+                timestamp, timestamp);
+        jdbcTemplate.update("""
+                INSERT INTO menu_items (
+                    id, restaurant_id, name, description, price, available,
+                    created_at, updated_at
+                ) VALUES (?, ?, 'Pasta', 'Menu detail', 12.50, true, ?, ?)
+                """, menuItemId, restaurantId, timestamp, timestamp);
+        insertOrder(customerOrderId, customerId, restaurantId, timestamp);
+        insertOrder(anotherOrderId, anotherCustomerId, restaurantId, timestamp);
+        jdbcTemplate.update("""
+                INSERT INTO order_items (
+                    id, order_id, menu_item_id, item_name,
+                    unit_price, quantity, line_total
+                ) VALUES (?, ?, ?, 'Pasta', 12.50, 1, 12.50)
+                """, UUID.randomUUID(), customerOrderId, menuItemId);
+
+        SupportContext context = supportContextService.load(customerId, null);
+
+        assertEquals(1, context.orders().size());
+        assertEquals(customerOrderId.toString().substring(28),
+                context.orders().getFirst().orderReference());
+        assertEquals("Pasta",
+                context.orders().getFirst().items().getFirst().name());
+        assertFalse(context.orders().getFirst().riderAssigned());
+        assertEquals("Pasta",
+                context.menus().getFirst().availableItems().getFirst().name());
+        assertThrows(BusinessException.class,
+                () -> supportContextService.load(customerId, anotherOrderId));
+    }
+
+    private void insertCustomer(UUID customerId, Timestamp timestamp) {
+        jdbcTemplate.update("""
+                INSERT INTO users (
+                    id, name, email, password_hash, role, created_at, updated_at
+                ) VALUES (?, 'Test', ?, 'hash', 'CUSTOMER', ?, ?)
+                """,
+                customerId, "customer-" + customerId + "@example.com",
+                timestamp, timestamp);
+    }
+
+    private void insertOrder(UUID orderId, UUID customerId,
+                             UUID restaurantId, Timestamp timestamp) {
+        jdbcTemplate.update("""
+                INSERT INTO orders (
+                    id, customer_id, restaurant_id, status, total,
+                    idempotency_key, request_hash, created_at, updated_at
+                ) VALUES (?, ?, ?, 'PLACED', 12.50, ?, ?, ?, ?)
+                """,
+                orderId, customerId, restaurantId, "key-" + orderId,
+                "0123456789abcdef0123456789abcdef"
+                        + "0123456789abcdef0123456789abcdef",
+                timestamp, timestamp);
     }
 }

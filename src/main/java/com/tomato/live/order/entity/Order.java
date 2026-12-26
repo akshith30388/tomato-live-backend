@@ -77,6 +77,12 @@ public class Order implements AuditedEntity {
     @Column(name = "assigned_rider_id")
     private UUID assignedRiderId;
 
+    @Column(name = "delivery_latitude", precision = 10, scale = 7)
+    private BigDecimal deliveryLatitude;
+
+    @Column(name = "delivery_longitude", precision = 10, scale = 7)
+    private BigDecimal deliveryLongitude;
+
     protected Order() {
     }
 
@@ -146,8 +152,24 @@ public class Order implements AuditedEntity {
         this.updatedAt = timestamp;
     }
 
+    public void markPaymentFailed(Instant timestamp) {
+        if (paymentStatus == PaymentStatus.PENDING
+                || paymentStatus == PaymentStatus.FAILED) {
+            this.paymentStatus = PaymentStatus.FAILED;
+            this.updatedAt = timestamp;
+        }
+    }
+
     public UUID getAssignedRiderId() {
         return assignedRiderId;
+    }
+
+    public BigDecimal getDeliveryLatitude() {
+        return deliveryLatitude;
+    }
+
+    public BigDecimal getDeliveryLongitude() {
+        return deliveryLongitude;
     }
 
     public void transitionTo(OrderStatus status, Instant timestamp) {

@@ -3,7 +3,9 @@ package com.tomato.live.order.controller;
 import com.tomato.live.order.dto.CreateOrderRequest;
 import com.tomato.live.order.dto.OrderResponse;
 import com.tomato.live.order.dto.OrderDetailResponse;
+import com.tomato.live.order.dto.OrderTrackingResponse;
 import com.tomato.live.order.service.OrderService;
+import com.tomato.live.order.service.OrderTrackingService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.responses.ApiResponses;
@@ -11,8 +13,10 @@ import io.swagger.v3.oas.annotations.security.SecurityRequirement;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestHeader;
@@ -30,9 +34,12 @@ import java.util.UUID;
 @SecurityRequirement(name = "bearerAuth")
 public class OrderController {
     private final OrderService orderService;
+    private final OrderTrackingService orderTrackingService;
 
-    public OrderController(OrderService orderService) {
+    public OrderController(OrderService orderService,
+                           OrderTrackingService orderTrackingService) {
         this.orderService = orderService;
+        this.orderTrackingService = orderTrackingService;
     }
 
     @PostMapping
@@ -66,6 +73,26 @@ public class OrderController {
             @PathVariable UUID orderId,
             Authentication authentication) {
         return orderService.findCustomerOrder(orderId, authentication);
+    }
+
+    @GetMapping("/{orderId}/tracking")
+    @Operation(summary = "Get live order tracking and estimated arrival",
+            description = "ETA is an estimate based on straight-line distance "
+                    + "and configurable average rider speed. A stale or missing "
+                    + "location has no ETA.")
+    public OrderTrackingResponse tracking(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderTrackingService.getTracking(orderId, authentication);
+    }
+
+    @GetMapping(value = "/{orderId}/tracking/stream",
+            produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    @Operation(summary = "Subscribe to live order tracking updates")
+    public SseEmitter trackingStream(
+            @PathVariable UUID orderId,
+            Authentication authentication) {
+        return orderTrackingService.stream(orderId, authentication);
     }
 
     @PostMapping("/{orderId}/accept")

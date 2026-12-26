@@ -121,6 +121,27 @@ class PaymentWebhookPostgresTest {
         assertEquals(0, count("dispatch_outbox"));
     }
 
+    @Test
+    void failedPaymentIsPersistedIdempotentlyWithoutDispatch() {
+        PaymentWebhookPayload payload = new PaymentWebhookPayload(
+                "evt-failed-" + UUID.randomUUID(),
+                "payment.failed",
+                orderId,
+                new BigDecimal("24.50"));
+
+        assertEquals("processed", paymentWebhookService.process(payload).status());
+        entityManager.flush();
+        assertEquals("FAILED", paymentStatus());
+        assertEquals(1, count("payment_webhook_events"));
+        assertEquals(0, count("dispatch_outbox"));
+
+        assertEquals("duplicate", paymentWebhookService.process(payload).status());
+        entityManager.flush();
+        assertEquals("FAILED", paymentStatus());
+        assertEquals(1, count("payment_webhook_events"));
+        assertEquals(0, count("dispatch_outbox"));
+    }
+
     private PaymentWebhookPayload successEvent(String eventId, BigDecimal amount) {
         return new PaymentWebhookPayload(
                 eventId, "payment.succeeded", orderId, amount);

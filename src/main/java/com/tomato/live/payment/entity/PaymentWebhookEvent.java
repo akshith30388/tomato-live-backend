@@ -19,6 +19,9 @@ public class PaymentWebhookEvent {
     @Column(name = "order_id", nullable = false)
     private UUID orderId;
 
+    @Column(name = "event_type", nullable = false, length = 100)
+    private String eventType;
+
     @Column(nullable = false, precision = 12, scale = 2)
     private BigDecimal amount;
 
@@ -34,6 +37,10 @@ public class PaymentWebhookEvent {
 
     public UUID getOrderId() {
         return orderId;
+    }
+
+    public String getEventType() {
+        return eventType;
     }
 
     public BigDecimal getAmount() {

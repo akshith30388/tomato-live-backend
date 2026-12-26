@@ -32,8 +32,8 @@ spring:
   rabbitmq:
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
-    username: ${RABBITMQ_USERNAME:tomato_app}
-    password: ${RABBITMQ_PASSWORD}
+    username: ${RABBITMQ_USERNAME:}
+    password: ${RABBITMQ_PASSWORD:}
     connection-timeout: 5s
     publisher-confirm-type: correlated
     publisher-returns: true
@@ -47,9 +47,26 @@ app:
   jwt:
     secret: ${JWT_SECRET:change-me-in-local-development-change-me-now}
     expiration-ms: ${JWT_EXPIRATION_MS:3600000}
+  dispatch:
+    radius-km: ${DISPATCH_RADIUS_KM:10}
+  eval:
+    enabled: ${EVAL_ENABLED:false}
+  tracking:
+    average-rider-speed-kmh: ${AVERAGE_RIDER_SPEED_KMH:20}
   rabbitmq:
     dispatch:
       enabled: ${DISPATCH_ENABLED:false}
+  payment:
+    webhook-secret: ${PAYMENT_WEBHOOK_SECRET:}
+    timestamp-tolerance-seconds: ${PAYMENT_WEBHOOK_TIMESTAMP_TOLERANCE_SECONDS:300}
+  support:
+    ai:
+      enabled: ${SUPPORT_AI_ENABLED:false}
+      base-url: ${SUPPORT_AI_BASE_URL:http://localhost:11434/v1}
+      model: ${SUPPORT_AI_MODEL:qwen2.5:3b}
+      api-key: ${SUPPORT_AI_API_KEY:}
+      connect-timeout: ${SUPPORT_AI_CONNECT_TIMEOUT:2s}
+      response-timeout: ${SUPPORT_AI_RESPONSE_TIMEOUT:15s}
 
 springdoc:
   api-docs:

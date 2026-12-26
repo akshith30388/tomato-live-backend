@@ -8,6 +8,7 @@ import com.tomato.live.dispatch.service.DispatchOutboxRetryService;
 import com.tomato.live.auth.security.AuthenticatedUser;
 import com.tomato.live.order.entity.Order;
 import com.tomato.live.order.repository.OrderRepository;
+import com.tomato.live.order.service.OrderTrackingEventService;
 import com.tomato.live.restaurant.entity.Restaurant;
 import com.tomato.live.rider.entity.Rider;
 import com.tomato.live.rider.entity.RiderOffer;
@@ -16,6 +17,7 @@ import com.tomato.live.rider.repository.RiderRepository;
 import com.tomato.live.rider.service.DispatchAssignmentResult;
 import com.tomato.live.rider.service.OfferExpiredException;
 import com.tomato.live.rider.service.RiderLocationStore;
+import com.tomato.live.rider.service.RiderLocation;
 import com.tomato.live.rider.service.RiderOfferService;
 import com.tomato.live.user.entity.User;
 import org.junit.jupiter.api.BeforeEach;
@@ -49,6 +51,7 @@ class RiderOfferDispatchTest {
     private OrderRepository orderRepository;
     private RiderLocationStore locationStore;
     private DispatchOutboxRetryService retryService;
+    private OrderTrackingEventService trackingEventService;
     private RiderOfferService offerService;
     private Order order;
 
@@ -59,13 +62,15 @@ class RiderOfferDispatchTest {
         orderRepository = mock(OrderRepository.class);
         locationStore = mock(RiderLocationStore.class);
         retryService = mock(DispatchOutboxRetryService.class);
+        trackingEventService = mock(OrderTrackingEventService.class);
         offerService = new RiderOfferService(
                 offerRepository, riderRepository, orderRepository,
-                locationStore, retryService, 10);
+                locationStore, retryService, trackingEventService, 10);
         order = mock(Order.class);
         Restaurant restaurant = mock(Restaurant.class);
         when(orderRepository.findWithLockById(orderId))
                 .thenReturn(Optional.of(order));
+        when(orderRepository.save(order)).thenReturn(order);
         when(order.getId()).thenReturn(orderId);
         when(order.getStatus()).thenReturn(OrderStatus.READY);
         when(order.getPaymentStatus()).thenReturn(PaymentStatus.PAID);
@@ -130,6 +135,14 @@ class RiderOfferDispatchTest {
                 .thenReturn(Optional.of(nearestEligible));
         when(riderRepository.findWithLockById(fartherEligibleId))
                 .thenReturn(Optional.of(fartherEligible));
+        when(locationStore.findLocation(staleId)).thenReturn(Optional.of(
+                location(Instant.now().minusSeconds(61))));
+        when(locationStore.findLocation(fullId)).thenReturn(Optional.of(
+                location(Instant.now())));
+        when(locationStore.findLocation(nearestEligibleId)).thenReturn(Optional.of(
+                location(Instant.now())));
+        when(locationStore.findLocation(fartherEligibleId)).thenReturn(Optional.of(
+                location(Instant.now())));
 
         assertEquals(DispatchAssignmentResult.ASSIGNED,
                 offerService.assignNext(orderId));
@@ -207,6 +220,8 @@ class RiderOfferDispatchTest {
                 .thenReturn(List.of(nextRiderId));
         when(riderRepository.findWithLockById(nextRiderId))
                 .thenReturn(Optional.of(nextRider));
+        when(locationStore.findLocation(nextRiderId)).thenReturn(Optional.of(
+                location(Instant.now())));
 
         offerService.expireOffers();
 
@@ -244,5 +259,12 @@ class RiderOfferDispatchTest {
         when(authentication.getPrincipal()).thenReturn(
                 new AuthenticatedUser(userId, "rider@example.com", Role.RIDER));
         return authentication;
+    }
+
+    private RiderLocation location(Instant lastUpdatedAt) {
+        return new RiderLocation(
+                new BigDecimal("17.38"),
+                new BigDecimal("78.48"),
+                lastUpdatedAt);
     }
 }
