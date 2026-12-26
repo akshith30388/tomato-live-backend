@@ -113,7 +113,7 @@ flowchart LR
     Tracking -->|Authorized snapshots| CustomerStream
     SSE -->|Status + rider location| CustomerStream
     Support -->|Owner-scoped, read-only context| PG
-    Support -->|Fresh ETA only; no raw coordinates| Tracking
+    Support -->|Fresh ETA only, no raw coordinates| Tracking
     Support -.->|Only when explicitly enabled| AiProvider
 ```
 
@@ -340,7 +340,7 @@ sequenceDiagram
     Order->>DB: Lock order and persist READY
     Provider->>Webhook: Signed payment.succeeded event
     Webhook->>Webhook: Verify exact raw-body HMAC and timestamp
-    Webhook->>DB: Lock order; validate amount and persist event + PAID
+    Webhook->>DB: Lock order, validate amount and persist event + PAID
     alt Order already READY
         Webhook->>Outbox: Insert or re-queue in same transaction
     else Payment confirmed before READY
@@ -349,19 +349,19 @@ sequenceDiagram
     Pub->>Outbox: Claim due rows with SKIP LOCKED
     Pub->>DB: Publish only PAID, READY orders
     Pub->>MQ: Persistent JSON + correlation ID
-    MQ-->>Pub: Confirm (or return/failure)
+    MQ-->>Pub: Confirm or return failure
     Pub->>Outbox: Mark published only after confirm
     MQ->>Consumer: Deliver message asynchronously
-    Consumer->>DB: Lock order; check active offer/assignment
+    Consumer->>DB: Lock order and check active offer or assignment
     Consumer->>Redis: Search nearby riders by distance
     Redis-->>Consumer: Online and fresh rider IDs
-    Consumer->>DB: Lock rider; check availability/capacity
+    Consumer->>DB: Lock rider and check availability or capacity
     Consumer->>DB: Persist 30-second offer
     Rider->>DB: Accept or reject
-    DB->>Outbox: Rejection/expired acceptance makes retry immediately due
+    DB->>Outbox: Rejection or expired acceptance makes retry immediately due
     DB->>DB: Background expiry poll persists EXPIRED and continues
     Consumer->>Outbox: Schedule durable retry on Redis connection failure
-    Consumer-->>MQ: Other failures retry; confirmed dead-letter after limit
+    Consumer-->>MQ: Other failures retry, confirmed dead-letter after limit
 ```
 
 ## Project structure
