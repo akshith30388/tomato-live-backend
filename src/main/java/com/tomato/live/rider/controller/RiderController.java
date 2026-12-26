@@ -49,11 +49,21 @@ public class RiderController {
         return riderService.changeAvailability(request, authentication);
     }
 
-    @PostMapping("/location")
+    @PostMapping({"/location", "/{riderId}/location"})
     @Operation(summary = "Store authenticated rider GPS location")
     public RiderProfileResponse updateLocation(
+            @PathVariable(required = false) UUID riderId,
             @Valid @RequestBody RiderLocationRequest request,
             Authentication authentication) {
+        if (riderId != null) {
+            RiderProfileResponse me = riderService.getOrCreateProfile(authentication);
+            if (!me.id().equals(riderId)) {
+                throw new com.tomato.live.common.exception.BusinessException(
+                        org.springframework.http.HttpStatus.FORBIDDEN,
+                        "FORBIDDEN",
+                        "You cannot update another rider's location");
+            }
+        }
         return riderService.updateLocation(request, authentication);
     }
 
@@ -65,11 +75,21 @@ public class RiderController {
         return riderOfferService.getOffers(riderId, authentication);
     }
 
-    @PostMapping("/offers/{offerId}/accept")
+    @PostMapping({"/offers/{offerId}/accept", "/{riderId}/offers/{offerId}/accept"})
     @Operation(summary = "Accept an active rider offer")
     public void acceptOffer(
+            @PathVariable(required = false) UUID riderId,
             @PathVariable UUID offerId,
             Authentication authentication) {
+        if (riderId != null) {
+            RiderProfileResponse me = riderService.getOrCreateProfile(authentication);
+            if (!me.id().equals(riderId)) {
+                throw new com.tomato.live.common.exception.BusinessException(
+                        org.springframework.http.HttpStatus.FORBIDDEN,
+                        "FORBIDDEN",
+                        "You cannot accept another rider's offer");
+            }
+        }
         riderOfferService.accept(offerId, authentication);
     }
 

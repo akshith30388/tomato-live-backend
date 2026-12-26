@@ -26,7 +26,7 @@ public class SupportController {
         this.supportService = supportService;
     }
 
-    @PostMapping("/chat")
+    @PostMapping({"/chat", "/ask"})
     @Operation(
             summary = "Ask a read-only question about your orders",
             description = "Only customer-owned orders are included. AI requests "

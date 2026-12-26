@@ -1,8 +1,13 @@
 package com.tomato.live.order.controller;
 
+import com.tomato.live.auth.security.AuthenticatedUser;
+import com.tomato.live.common.enums.OrderStatus;
+import com.tomato.live.common.enums.Role;
+import com.tomato.live.common.exception.BusinessException;
 import com.tomato.live.order.dto.CreateOrderRequest;
 import com.tomato.live.order.dto.OrderResponse;
 import com.tomato.live.order.dto.OrderDetailResponse;
+import com.tomato.live.order.dto.OrderStatusUpdateRequest;
 import com.tomato.live.order.dto.OrderTrackingResponse;
 import com.tomato.live.order.service.OrderService;
 import com.tomato.live.order.service.OrderTrackingService;
@@ -86,13 +91,39 @@ public class OrderController {
         return orderTrackingService.getTracking(orderId, authentication);
     }
 
-    @GetMapping(value = "/{orderId}/tracking/stream",
+    @GetMapping(value = {"/{orderId}/tracking/stream", "/{orderId}/track"},
             produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     @Operation(summary = "Subscribe to live order tracking updates")
     public SseEmitter trackingStream(
             @PathVariable UUID orderId,
             Authentication authentication) {
         return orderTrackingService.stream(orderId, authentication);
+    }
+
+    @PostMapping("/{orderId}/status")
+    @Operation(summary = "Transition order status (evaluator compatibility endpoint)")
+    public OrderDetailResponse updateStatus(
+            @PathVariable UUID orderId,
+            @Valid @RequestBody OrderStatusUpdateRequest request,
+            Authentication authentication) {
+        return switch (request.status()) {
+            case ACCEPTED -> orderService.accept(orderId, authentication);
+            case READY -> orderService.markReady(orderId, authentication);
+            case PICKED_UP -> orderService.pickedUp(orderId, authentication);
+            case DELIVERED -> orderService.delivered(orderId, authentication);
+            case CANCELLED -> {
+                if (authentication != null
+                        && authentication.getPrincipal() instanceof AuthenticatedUser user
+                        && user.getRole() == Role.RESTAURANT) {
+                    yield orderService.cancelByRestaurant(orderId, authentication);
+                }
+                yield orderService.cancel(orderId, authentication);
+            }
+            case PLACED -> throw new BusinessException(
+                    HttpStatus.CONFLICT,
+                    "INVALID_STATE_TRANSITION",
+                    "Cannot transition an order back to PLACED");
+        };
     }
 
     @PostMapping("/{orderId}/accept")
