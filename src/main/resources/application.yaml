@@ -30,10 +30,12 @@ spring:
       password: ${REDIS_PASSWORD:}
 
   rabbitmq:
-    host: ${RABBITMQ_HOST:localhost}
+   host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USERNAME:}
     password: ${RABBITMQ_PASSWORD:}
+    ssl:
+      enabled: ${RABBITMQ_SSL_ENABLED:false}
     connection-timeout: 5s
     publisher-confirm-type: correlated
     publisher-returns: true
